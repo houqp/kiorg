@@ -97,6 +97,13 @@ rayon = { workspace = true }
 
 egui_nerdfonts = { git = "https://github.com/houqp/egui_nerdfonts", rev = "634cab63aee8c8ade07d6ea5205702d1af40ffa3" }
 ahash = "0.8"
+bytemuck = { version = "1", features = ["derive"] }
+
+# mesh preview loaders (3MF triangles, STEP B-rep tessellation)
+glam = "0.31"
+lib3mf-core = "0.4"
+truck-stepio = "0.3"
+truck-meshalgo = { version = "0.4", default-features = false, features = ["tessellation"] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 egui_term = { git = "https://github.com/houqp/egui_term.git", rev = "c662ba0df76684cf15a15276be90d33c9efa348a" }
@@ -105,7 +112,6 @@ egui_term = { git = "https://github.com/houqp/egui_term.git", rev = "c662ba0df76
 objc2 = "0.5.2"
 objc2-app-kit = { version = "0.2.2", features = ["NSWorkspace", "NSRunningApplication"] }
 objc2-foundation = { version = "0.2.2", features = ["NSURL", "NSString", "NSArray", "NSFileManager"] }
-objc2-uniform-type-identifiers = { version = "0.2.2", features = ["UTType"] }
 pdfium-bind = { path = "../pdfium-bind", default-features = false, features = ["static"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
@@ -132,6 +138,7 @@ path = "benches/top_banner_bench.rs"
 criterion = "0.5"
 egui_kittest = { version = "0.34", features = ["eframe"] }
 kiorg = { path = ".", features = ["testing"] }
+truck-modeling = "0.6"
 windows-sys = { version = "0.61.0", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",

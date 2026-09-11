@@ -33,6 +33,12 @@ pub mod metadata {
     pub const PDF_TRAPPED: &str = "Trapped";
     pub const PDF_CREATION_DATE: &str = "CreationDate";
     pub const PDF_MOD_DATE: &str = "ModDate";
+
+    // Mesh metadata (STL, 3MF, STEP)
+    pub const MESH_FORMAT: &str = "Format";
+    pub const MESH_TRIANGLES: &str = "Triangles";
+    pub const MESH_VERTICES: &str = "Vertices";
+    pub const MESH_BOUNDING_BOX: &str = "Bounding Box";
 }
 
 /// Type alias for the async preview content receiver
@@ -107,7 +113,7 @@ impl PdfMeta {
 
     #[inline]
     pub fn page_input_id(&self) -> egui::Id {
-        egui::Id::new(format!("pdf_page_input_{}", &self.file_id))
+        egui::Id::new(format!("pdf_page_input_{}", self.file_id))
     }
 }
 
@@ -326,6 +332,74 @@ impl ImageMeta {
     }
 }
 
+/// Packed GPU vertex for the shared wgpu mesh preview (28 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct MeshVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    /// Normalized sRGB-like RGBA albedo (`Rgba8Unorm` in wgpu).
+    pub color: [u8; 4],
+}
+
+/// Total triangle count of a loaded mesh file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriangleCount {
+    /// Exact total number of triangles in the source file.
+    Exact(usize),
+    /// Lower bound when tessellation stopped early at the preview cap.
+    AtLeast(usize),
+}
+
+/// Triangle mesh ready for the shared wgpu preview (STL, 3MF, STEP)
+#[derive(Clone)]
+pub struct MeshMeta {
+    /// File name shown as the preview title
+    pub title: String,
+    /// Path + mtime; GPU vertex cache and camera temp data both use this
+    pub file_id: std::sync::Arc<str>,
+    /// Source format label, e.g. "STL (Binary)"
+    pub format: String,
+    /// Total triangles in the file (exact or lower bound when stopped early)
+    pub triangle_count: TriangleCount,
+    /// Original axis-aligned size before normalization
+    pub extents: [f64; 3],
+    /// Unit of `extents` when the format records one (3MF), e.g. "mm"
+    pub unit: Option<&'static str>,
+    /// Packed vertices uploaded to the GPU (3 per displayed triangle)
+    pub vertices: std::sync::Arc<Vec<MeshVertex>>,
+}
+
+impl MeshMeta {
+    #[must_use]
+    pub fn displayed_triangles(&self) -> usize {
+        self.vertices.len() / 3
+    }
+
+    #[must_use]
+    pub fn is_truncated(&self) -> bool {
+        match self.triangle_count {
+            TriangleCount::Exact(total) => total > self.displayed_triangles(),
+            TriangleCount::AtLeast(_) => true,
+        }
+    }
+}
+
+impl std::fmt::Debug for MeshMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MeshMeta")
+            .field("title", &self.title)
+            .field("file_id", &self.file_id)
+            .field("format", &self.format)
+            .field("triangle_count", &self.triangle_count)
+            .field("displayed_triangles", &self.displayed_triangles())
+            .field("extents", &self.extents)
+            .field("unit", &self.unit)
+            .field("vertex_count", &self.vertices.len())
+            .finish()
+    }
+}
+
 /// Represents different types of preview content that can be displayed in the right panel
 #[derive(Clone, Debug)]
 pub enum PreviewContent {
@@ -352,6 +426,8 @@ pub enum PreviewContent {
     Ebook(EbookMeta),
     /// Directory content with a list of entries
     Directory(Vec<DirectoryEntry>),
+    /// Triangle mesh rendered with wgpu (STL, 3MF, STEP)
+    Mesh(MeshMeta),
     Loading {
         path: PathBuf,
         receiver: PreviewReceiver,

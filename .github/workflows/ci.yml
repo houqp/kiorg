@@ -109,6 +109,10 @@ jobs:
     - name: Run tests
       run: cargo nextest run
 
+    - name: Test mesh GPU rendering
+      if: runner.os == 'macOS'
+      run: cargo test -p kiorg --lib --features snapshot mesh_render_gpu
+
   bundle-linux:
     name: Bundle Packaging (Linux - ${{ matrix.arch }})
     needs: test

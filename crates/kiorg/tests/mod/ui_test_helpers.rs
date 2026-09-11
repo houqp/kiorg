@@ -624,3 +624,63 @@ pub fn create_test_video(path: &PathBuf) -> PathBuf {
     assert!(path.exists());
     path.clone()
 }
+
+/// Create a binary STL tetrahedron for preview tests.
+pub fn create_test_stl(path: &PathBuf) -> PathBuf {
+    fn tri(buf: &mut Vec<u8>, n: [f32; 3], v0: [f32; 3], v1: [f32; 3], v2: [f32; 3]) {
+        for v in [n, v0, v1, v2] {
+            for c in v {
+                buf.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        buf.extend_from_slice(&0u16.to_le_bytes());
+    }
+
+    let v0 = [1.0_f32, 1.0, 1.0];
+    let v1 = [1.0_f32, -1.0, -1.0];
+    let v2 = [-1.0_f32, 1.0, -1.0];
+    let v3 = [-1.0_f32, -1.0, 1.0];
+
+    let mut bytes = vec![0u8; kiorg::ui::preview::stl::BINARY_HEADER_LEN];
+    let count_at = kiorg::ui::preview::stl::BINARY_HEADER_LEN - std::mem::size_of::<u32>();
+    bytes[count_at..].copy_from_slice(&4u32.to_le_bytes());
+    tri(&mut bytes, [1.0, 1.0, -1.0], v0, v1, v2);
+    tri(&mut bytes, [1.0, -1.0, 1.0], v0, v3, v1);
+    tri(&mut bytes, [-1.0, 1.0, 1.0], v0, v2, v3);
+    tri(&mut bytes, [-1.0, -1.0, -1.0], v1, v3, v2);
+
+    std::fs::write(path, bytes).unwrap();
+    assert!(path.exists());
+    path.clone()
+}
+
+/// Create a one-triangle 3MF package for preview tests.
+pub fn create_test_3mf(path: &PathBuf) -> PathBuf {
+    let file = std::fs::File::create(path).unwrap();
+    kiorg::ui::preview::three_mf::write_simple_triangle_3mf(file).unwrap();
+    assert!(path.exists());
+    path.clone()
+}
+
+/// Create a unit-cube STEP file for preview tests.
+pub fn create_test_step(path: &PathBuf) -> PathBuf {
+    use truck_meshalgo::prelude::{Point3, Vector3};
+    use truck_modeling::builder;
+    use truck_stepio::out::{CompleteStepDisplay, StepHeaderDescriptor, StepModel};
+
+    let v = builder::vertex(Point3::new(0.0, 0.0, 0.0));
+    let e = builder::tsweep(&v, Vector3::unit_x());
+    let f = builder::tsweep(&e, Vector3::unit_y());
+    let cube = builder::tsweep(&f, Vector3::unit_z());
+    let step = CompleteStepDisplay::new(
+        StepModel::from(&cube.compress()),
+        StepHeaderDescriptor {
+            file_name: "cube.step".into(),
+            ..Default::default()
+        },
+    )
+    .to_string();
+    std::fs::write(path, step).unwrap();
+    assert!(path.exists());
+    path.clone()
+}
