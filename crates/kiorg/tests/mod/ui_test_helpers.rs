@@ -250,17 +250,23 @@ pub fn create_test_epub(path: &PathBuf) {
     assert!(path.exists());
 }
 
-/// Create a minimal test PDF file with multiple pages
+/// Create a minimal test PDF file with multiple pages of the same size
 pub fn create_test_pdf(path: &PathBuf, page_count: isize) {
-    // Create a minimal multi-page PDF using a simple approach
-    // This creates a basic PDF structure with the specified number of pages
-    let pdf_content = create_minimal_pdf_content(page_count);
+    let page_count = usize::try_from(page_count).unwrap_or(0);
+    let page_sizes = vec![(612, 792); page_count];
+    create_test_pdf_with_page_sizes(path, &page_sizes);
+}
+
+/// Create a minimal test PDF whose pages use the given media boxes, in points.
+pub fn create_test_pdf_with_page_sizes(path: &PathBuf, page_sizes: &[(u32, u32)]) {
+    let pdf_content = create_minimal_pdf_content(page_sizes);
     std::fs::write(path, pdf_content).unwrap();
     assert!(path.exists());
 }
 
-/// Generate minimal PDF content with the specified number of pages
-fn create_minimal_pdf_content(page_count: isize) -> Vec<u8> {
+/// Generate minimal PDF content with the specified page sizes, in points.
+fn create_minimal_pdf_content(page_sizes: &[(u32, u32)]) -> Vec<u8> {
+    let page_count = page_sizes.len() as isize;
     // Create a properly structured PDF that PDFium can parse
     let mut content = Vec::new();
     let mut offsets = Vec::new();
@@ -324,8 +330,9 @@ fn create_minimal_pdf_content(page_count: isize) -> Vec<u8> {
         );
         let stream_length = stream_content.len();
 
+        let (page_width, page_height) = page_sizes[i as usize];
         let page = format!(
-            "{page_obj_num} 0 obj\n<<\n/Type /Page\n/Parent 2 0 R\n/MediaBox [0 0 612 792]\n/Contents {content_obj_num} 0 R\n/Resources <<\n/Font <<\n/F1 <<\n/Type /Font\n/Subtype /Type1\n/BaseFont /Helvetica\n>>\n>>\n>>\n>>\nendobj\n"
+            "{page_obj_num} 0 obj\n<<\n/Type /Page\n/Parent 2 0 R\n/MediaBox [0 0 {page_width} {page_height}]\n/Contents {content_obj_num} 0 R\n/Resources <<\n/Font <<\n/F1 <<\n/Type /Font\n/Subtype /Type1\n/BaseFont /Helvetica\n>>\n>>\n>>\n>>\nendobj\n"
         );
         content.extend_from_slice(page.as_bytes());
 
