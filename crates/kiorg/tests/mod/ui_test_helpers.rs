@@ -40,15 +40,14 @@ pub fn create_test_image(path: &PathBuf) -> PathBuf {
 /// Create a test zip file with some entries
 pub fn create_test_zip(path: &PathBuf) -> PathBuf {
     use std::io::Write;
-    use zip::write::FileOptions;
+    use zip::write::SimpleFileOptions;
 
     let file = std::fs::File::create(path).unwrap();
     let mut zip = zip::ZipWriter::new(file);
 
-    // Use explicit type annotation to fix the compiler error
-    let options = FileOptions::default()
+    let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Stored)
-        .unix_permissions(0o755) as FileOptions<'_, ()>;
+        .unix_permissions(0o755);
 
     // Add a few entries to the zip
     zip.start_file("file1.txt", options).unwrap();
@@ -118,14 +117,14 @@ pub fn create_test_tar(path: &PathBuf) -> PathBuf {
 /// Create a demo ZIP file for showcase
 pub fn create_demo_zip(path: &PathBuf) {
     use std::io::Write;
-    use zip::write::FileOptions;
+    use zip::write::SimpleFileOptions;
 
     let file = std::fs::File::create(path).unwrap();
     let mut zip = zip::ZipWriter::new(file);
 
-    let options = FileOptions::default()
+    let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Stored)
-        .unix_permissions(0o755) as FileOptions<'_, ()>;
+        .unix_permissions(0o755);
 
     // 1. Text file
     zip.start_file("README.txt", options).unwrap();
@@ -160,15 +159,14 @@ pub fn create_demo_zip(path: &PathBuf) {
 /// Create a minimal test EPUB file
 pub fn create_test_epub(path: &PathBuf) {
     use std::io::Write;
-    use zip::write::FileOptions;
+    use zip::write::SimpleFileOptions;
 
     let file = std::fs::File::create(path).unwrap();
     let mut zip = zip::ZipWriter::new(file);
 
-    // Use explicit type annotation to fix the compiler error
-    let options = FileOptions::default()
+    let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Stored)
-        .unix_permissions(0o755) as FileOptions<'_, ()>;
+        .unix_permissions(0o755);
 
     // Add mimetype file (required for EPUB)
     zip.start_file("mimetype", options).unwrap();

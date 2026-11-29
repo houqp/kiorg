@@ -11,7 +11,7 @@ default-members = ["crates/kiorg"]
 resolver = "2"
 
 [workspace.dependencies]
-ffmpeg-sidecar = "2.4.0"
+ffmpeg-sidecar = "2.7.1"
 rayon = "1"
 
 [profile.release]

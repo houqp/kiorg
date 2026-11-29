@@ -376,13 +376,13 @@ fn extract_video_thumbnail(
     }
 
     // Use provided cover if already exists
-    if !skip_remaining && has_attached_pic {
-        if let Some(Ok(pic_frame)) =
+    if !skip_remaining
+        && has_attached_pic
+        && let Some(Ok(pic_frame)) =
             extract_and_score_frame(path_str, 0.0, available_width, Some("disp:attached_pic"))
-        {
-            samples.push(pic_frame);
-            skip_remaining = true;
-        }
+    {
+        samples.push(pic_frame);
+        skip_remaining = true;
     }
 
     // 2. Sample remaining positions in parallel if duration is known

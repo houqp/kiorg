@@ -188,7 +188,7 @@ fn parse_binary<R: Read + Seek>(
         reader
             .read_exact(buf)
             .map_err(|e| format!("failed to read STL triangles: {e}"))?;
-        for record in buf.chunks_exact(BINARY_TRIANGLE_LEN) {
+        for record in buf.as_chunks::<BINARY_TRIANGLE_LEN>().0 {
             let n = f32x3_le(&record[0..12]);
             let v0 = f32x3_le(&record[12..24]);
             let v1 = f32x3_le(&record[24..36]);

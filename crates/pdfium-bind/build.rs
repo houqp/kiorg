@@ -112,24 +112,29 @@ fn download_and_unpack(url: &str, target_dir: &Path, expected_checksum: &str) {
         .call()
         .expect("Failed to download PDFium binary");
 
-    if response.status() != 200 {
+    if response.status().as_u16() != 200 {
         panic!(
             "Failed to download PDFium binary from {}: {} {}",
             url,
             response.status(),
-            response.status_text()
+            response.status().canonical_reason().unwrap_or("")
         );
     }
 
     let mut body = Vec::new();
     response
+        .into_body()
         .into_reader()
         .read_to_end(&mut body)
         .expect("Failed to read PDFium binary body");
 
     let mut hasher = Sha256::new();
     hasher.update(&body);
-    let hash = format!("{:x}", hasher.finalize());
+    let hash = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
 
     if hash != expected_checksum {
         panic!(
@@ -247,6 +252,13 @@ fn main() {
     }
 
     let feature_static = env::var("CARGO_FEATURE_STATIC").is_ok();
+    let feature_libloading = env::var("CARGO_FEATURE_LIBLOADING").is_ok();
+    if feature_static && feature_libloading {
+        panic!("pdfium-bind feature `static` cannot be combined with `libloading`");
+    }
+    if !feature_static && !feature_libloading {
+        panic!("pdfium-bind requires either the `static` or the `libloading` feature");
+    }
 
     println!("cargo:rerun-if-env-changed=PDFIUM_STATIC_LIB_PATH");
     println!("cargo:rerun-if-env-changed=PDFIUM_DYNAMIC_LIB_PATH");
