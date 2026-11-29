@@ -342,6 +342,8 @@ impl Kiorg {
             inline_rename: None,
         };
 
+        crate::ui::preview::mesh::init_wgpu(cc);
+
         app.refresh_entries();
         Ok(app)
     }
