@@ -1,13 +1,13 @@
 //! HEIF/HEIC preview plugin for kiorg
 //!
-//! This plugin uses libheif-rs to decode HEIF/HEIC images and render them as PNG previews.
+//! This plugin uses heifer (pure Rust) to decode HEIF/HEIC images and render them as PNG previews.
 
 use kiorg_plugin::{
     Component, ImageComponent, ImageFormat, ImageSource, PluginCapabilities, PluginHandler,
     PluginMetadata, PluginResponse, PreviewCapability, TableComponent, TitleComponent,
 };
-use libheif_rs::{Channel, ColorSpace, HeifContext, LibHeif, RgbChroma};
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{BufReader, Cursor, Seek, SeekFrom};
 
 struct HeifPlugin {
     metadata: PluginMetadata,
@@ -42,7 +42,7 @@ impl PluginHandler for HeifPlugin {
                 ],
             },
             Err(e) => PluginResponse::Error {
-                message: format!("Failed to process HEIF file: {}", e),
+                message: format!("Failed to process HEIF file: {e}"),
             },
         }
     }
@@ -60,7 +60,7 @@ impl PluginHandler for HeifPlugin {
                 })],
             },
             Err(e) => PluginResponse::Error {
-                message: format!("Failed to process HEIF file for popup: {}", e),
+                message: format!("Failed to process HEIF file for popup: {e}"),
             },
         }
     }
@@ -76,103 +76,65 @@ impl HeifPlugin {
         path: &str,
         available_width: Option<f32>,
     ) -> Result<HeifData, Box<dyn std::error::Error>> {
-        let lib_heif = LibHeif::new();
-        let ctx = HeifContext::read_from_file(path)?;
-        let handle = ctx.primary_image_handle()?;
+        let mut reader = BufReader::new(File::open(path)?);
+        let decode_opts = heifer::Options::new().with_fallback_to_coded_color(true);
 
-        // Decode the image
-        let image = lib_heif.decode(&handle, ColorSpace::Rgb(RgbChroma::Rgb), None)?;
-
-        let width = image.width();
-        let height = image.height();
-
-        let planes = image.planes();
-        let interleaved_plane = planes.interleaved.ok_or("No interleaved plane found")?;
-        let data = interleaved_plane.data;
-        let stride = interleaved_plane.stride;
-
-        // Handle stride if necessary (if stride != width * 3)
-        let packed_data = if stride == (width * 3) as usize {
-            data.to_vec()
-        } else {
-            let mut buffer = Vec::with_capacity((width * height * 3) as usize);
-            for y in 0..height {
-                let start = (y as usize) * stride;
-                let end = start + (width as usize) * 3;
-                buffer.extend_from_slice(&data[start..end]);
+        let decoded = match available_width {
+            Some(width) => {
+                let max_width = if width.is_finite() && width >= 1.0 {
+                    width as u32
+                } else {
+                    1
+                };
+                let preview_opts =
+                    heifer::PreviewOptions::new(max_width, 0).with_decode_options(decode_opts);
+                heifer::decode_reader_preview_rgba8(&mut reader, &preview_opts)?
             }
-            buffer
+            None => heifer::decode_reader_srgb_rgba8(&mut reader, &decode_opts)?,
         };
 
-        // Create image buffer from raw data
-        let buffer = image::RgbImage::from_raw(width, height, packed_data)
-            .ok_or("Failed to create image buffer")?;
-        let mut dynamic_image = image::DynamicImage::ImageRgb8(buffer);
-
-        // Resize if the image is wider than available width
-        if let Some(available_width) = available_width {
-            let available_width_u32 = available_width as u32;
-            if width > available_width_u32 {
-                let new_height = (height as f64 * (available_width as f64 / width as f64)) as u32;
-                dynamic_image = dynamic_image.resize(
-                    available_width_u32,
-                    new_height,
-                    image::imageops::FilterType::Triangle,
-                );
-            }
-        }
+        let dynamic_image = if decoded.has_alpha {
+            let buffer = image::RgbaImage::from_raw(decoded.width, decoded.height, decoded.data)
+                .ok_or("Failed to create RGBA image buffer")?;
+            image::DynamicImage::ImageRgba8(buffer)
+        } else {
+            let (width, height) = (decoded.width, decoded.height);
+            let rgb = decoded.into_rgb8();
+            let buffer = image::RgbImage::from_raw(width, height, rgb)
+                .ok_or("Failed to create RGB image buffer")?;
+            image::DynamicImage::ImageRgb8(buffer)
+        };
 
         // Encode to PNG
         let mut png_data = Vec::new();
         let mut cursor = Cursor::new(&mut png_data);
         dynamic_image.write_to(&mut cursor, image::ImageFormat::Png)?;
 
-        // Get some metadata for the table
-        let mut metadata_rows = vec![
-            vec!["Width".to_string(), width.to_string()],
-            vec!["Height".to_string(), height.to_string()],
-        ];
-
-        if let Some(color_space) = image.color_space() {
-            metadata_rows.push(vec![
-                "Color Space".to_string(),
-                format!("{:?}", color_space),
-            ]);
-        }
-
-        metadata_rows.push(vec![
-            "Bit Depth".to_string(),
-            image
-                .bits_per_pixel(Channel::Interleaved)
-                .map(|b| b.to_string())
-                .unwrap_or_else(|| "Unknown".to_string()),
-        ]);
-
-        // Add metadata info
-        for metadata in handle.all_metadata() {
-            if metadata.item_type.to_string() != "Exif" {
-                continue;
+        // Collect metadata table rows for the preview pane (unused in popup).
+        // Failures here are non-fatal so an already-encoded preview is never discarded.
+        let mut metadata_rows = Vec::new();
+        if available_width.is_some() {
+            if let Some(info) = reader
+                .seek(SeekFrom::Start(0))
+                .ok()
+                .and_then(|_| heifer::read_info_reader(&mut reader).ok())
+            {
+                metadata_rows.push(vec!["Width".to_string(), info.width.to_string()]);
+                metadata_rows.push(vec!["Height".to_string(), info.height.to_string()]);
+                metadata_rows.push(vec![
+                    "Color Space".to_string(),
+                    if info.has_alpha { "RGBA" } else { "RGB" }.to_string(),
+                ]);
+                metadata_rows.push(vec!["Bit Depth".to_string(), info.bit_depth.to_string()]);
             }
 
-            // The first 4 bytes of the Exif data in HEIF are the offset to the TIFF header
-            if metadata.raw_data.len() >= 4 {
-                let offset =
-                    u32::from_be_bytes(metadata.raw_data[0..4].try_into().unwrap_or([0; 4]))
-                        as usize;
-                let tiff_data = match 4usize
-                    .checked_add(offset)
-                    .and_then(|start| metadata.raw_data.get(start..))
-                {
-                    Some(data) => data,
-                    None => {
-                        metadata_rows.push(vec![
-                            "EXIF Metadata".to_string(),
-                            "Invalid EXIF data offset".to_string(),
-                        ]);
-                        continue;
-                    }
-                };
-                if let Ok((exif_fields, _)) = exif::parse_exif(tiff_data) {
+            if let Some(exif_data) = reader
+                .seek(SeekFrom::Start(0))
+                .ok()
+                .and_then(|_| heifer::read_metadata_reader(&mut reader).ok())
+                .and_then(|meta| meta.exif)
+            {
+                if let Ok((exif_fields, _)) = exif::parse_exif(&exif_data) {
                     for field in &exif_fields {
                         metadata_rows.push(vec![
                             field.tag.to_string(),
