@@ -459,6 +459,25 @@ impl Shortcuts {
         self.rebuild_tree()
     }
 
+    /// Update the bindings for an action without rebuilding the lookup tree.
+    ///
+    /// Useful when applying multiple overrides at once (e.g. swapping the
+    /// bindings of two actions), where intermediate states would otherwise
+    /// conflict with defaults that are about to be overridden anyway.
+    /// Call [`Shortcuts::rebuild`] once afterwards to validate and rebuild.
+    pub fn set_shortcuts_deferred(
+        &mut self,
+        action: ShortcutAction,
+        shortcuts: Vec<KeyboardShortcut>,
+    ) {
+        self.action_to_shortcuts.insert(action, shortcuts);
+    }
+
+    /// Validate all bindings and rebuild the lookup tree.
+    pub fn rebuild(&mut self) -> Result<(), String> {
+        self.rebuild_tree()
+    }
+
     pub fn add_shortcuts(
         &mut self,
         action: ShortcutAction,
