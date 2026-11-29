@@ -97,7 +97,13 @@ impl<R: Read + Seek> ArchiveReader for BoundedArchive<'_, R> {
     }
 
     fn list_entries(&mut self) -> ThreeMfResult<Vec<String>> {
-        Ok(self.archive.file_names().map(str::to_string).collect())
+        self.archive
+            .file_names()
+            .map(|name| {
+                name.map(|name| name.into_owned())
+                    .map_err(|e| Lib3mfError::Io(std::io::Error::other(e)))
+            })
+            .collect()
     }
 }
 
@@ -521,12 +527,12 @@ pub fn write_3mf_package<W: std::io::Write + Seek>(
 ) -> zip::result::ZipResult<W> {
     use std::io::Write;
     use zip::ZipWriter;
-    use zip::write::FileOptions;
+    use zip::write::SimpleFileOptions;
 
     let mut zip = ZipWriter::new(writer);
-    let options = FileOptions::default()
+    let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Stored)
-        .unix_permissions(0o644) as FileOptions<'_, ()>;
+        .unix_permissions(0o644);
     for (name, content) in parts {
         zip.start_file(*name, options)?;
         zip.write_all(content.as_bytes())?;

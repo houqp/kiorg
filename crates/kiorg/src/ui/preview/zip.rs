@@ -83,12 +83,13 @@ pub fn read_zip_entries(entry: DirEntryMeta) -> Result<Vec<ZipEntry>, String> {
 
         let size = file.size();
         let is_dir = file.is_dir();
-        // Create a ZipEntry from the file
-        let entry = ZipEntry {
-            name: file.name().to_string(),
-            size,
-            is_dir,
+        // zip 9 returns an error for names that are not valid UTF-8. Preview
+        // still shows those entries with a lossy name.
+        let name = match file.name() {
+            Ok(name) => name.into_owned(),
+            Err(_) => String::from_utf8_lossy(file.name_raw()).into_owned(),
         };
+        let entry = ZipEntry { name, size, is_dir };
 
         entries.push(entry);
     }

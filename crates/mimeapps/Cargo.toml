@@ -14,10 +14,10 @@ include = ["src/**/*", "Cargo.toml", "README.md", "LICENSE"]
 [dependencies]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-file_type = "0"
-dirs = "6"
+file_type = "0.9"
+dirs = "7"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6.3"
+objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2" }
 objc2-foundation = { version = "0.3.2" }

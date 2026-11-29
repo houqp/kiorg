@@ -50,12 +50,11 @@ impl GoToPathState {
                 let mut dirs = Vec::new();
                 if let Ok(entries) = std::fs::read_dir("/") {
                     for entry in entries.flatten() {
-                        if let Ok(file_type) = entry.file_type() {
-                            if file_type.is_dir()
-                                || (file_type.is_symlink() && entry.path().is_dir())
-                            {
-                                dirs.push(entry.path());
-                            }
+                        if let Ok(file_type) = entry.file_type()
+                            && (file_type.is_dir()
+                                || (file_type.is_symlink() && entry.path().is_dir()))
+                        {
+                            dirs.push(entry.path());
                         }
                     }
                 }
@@ -108,10 +107,10 @@ impl GoToPathState {
         let mut dirs = Vec::new();
         if let Ok(entries) = std::fs::read_dir(parent) {
             for entry in entries.flatten() {
-                if let Ok(file_type) = entry.file_type() {
-                    if file_type.is_dir() || (file_type.is_symlink() && entry.path().is_dir()) {
-                        dirs.push(entry.path());
-                    }
+                if let Ok(file_type) = entry.file_type()
+                    && (file_type.is_dir() || (file_type.is_symlink() && entry.path().is_dir()))
+                {
+                    dirs.push(entry.path());
                 }
             }
         }
@@ -289,16 +288,17 @@ pub fn draw(ctx: &egui::Context, app: &mut Kiorg) {
                     let prev_input = state.input.clone();
                     state.update_suggestions();
                     // keep cursor to the end when we prepend content to user input automatically, e.g. `/`.
-                    if response.changed() && state.input != prev_input {
-                        if let Some(mut text_state) = TextEdit::load_state(ui.ctx(), response.id) {
-                            let new_len = state.input.chars().count();
-                            text_state
-                                .cursor
-                                .set_char_range(Some(egui::text::CCursorRange::one(
-                                    egui::text::CCursor::new(new_len),
-                                )));
-                            text_state.store(ui.ctx(), response.id);
-                        }
+                    if response.changed()
+                        && state.input != prev_input
+                        && let Some(mut text_state) = TextEdit::load_state(ui.ctx(), response.id)
+                    {
+                        let new_len = state.input.chars().count();
+                        text_state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::one(
+                                egui::text::CCursor::new(new_len),
+                            )));
+                        text_state.store(ui.ctx(), response.id);
                     }
                 }
             });

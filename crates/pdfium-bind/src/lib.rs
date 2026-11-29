@@ -13,7 +13,7 @@ static PDFIUM_INIT: Once = Once::new();
 
 /// Cleanup old cached PDFium library files from the cache directory.
 pub fn cleanup_cache() {
-    #[cfg(not(feature = "static"))]
+    #[cfg(feature = "libloading")]
     ffi::cleanup_cache();
 }
 
@@ -23,7 +23,7 @@ fn fpdf_wstr_to_string(fpdf_wstr_bytes: *mut u8, len_bytes: usize) -> Option<Str
         return None;
     }
     // Ensure the byte length is even for UTF-16 conversion, or handle it as an error
-    if len_bytes % 2 != 0 {
+    if !len_bytes.is_multiple_of(2) {
         return None; // Malformed UTF-16 string
     }
 
