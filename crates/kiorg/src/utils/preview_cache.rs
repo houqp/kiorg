@@ -177,8 +177,11 @@ mod tests {
 
         let (path_hash, mtime) = key.split_once('.').expect("key has a mtime suffix");
         assert_eq!(mtime, "0");
-        assert_eq!(path_hash.len(), 16);
         assert!(path_hash.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            u64::from_str_radix(path_hash, 16).expect("path hash is valid hex"),
+            calculate_path_hash(&entry.path)
+        );
 
         let other_path = DirEntryMeta {
             path: PathBuf::from("/tmp/other.txt"),
