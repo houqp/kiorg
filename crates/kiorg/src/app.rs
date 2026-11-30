@@ -201,6 +201,13 @@ impl Kiorg {
     ) -> Result<Self, KiorgError> {
         let config = config::load_config_with_override(config_dir_override.as_deref())?;
 
+        // Apply user-configured font zoom before any UI is rendered
+        if let Some(font) = &config.font
+            && let Some(zoom) = font.zoom
+        {
+            cc.egui_ctx.set_zoom_factor(zoom);
+        }
+
         // Create merged shortcuts: start with defaults and apply user overrides
         let mut merged_shortcuts = config::shortcuts::default_shortcuts();
         if let Some(user_shortcuts) = &config.shortcuts {
