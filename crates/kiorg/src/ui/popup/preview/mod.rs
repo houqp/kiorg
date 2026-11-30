@@ -212,7 +212,7 @@ pub fn draw(ctx: &Context, app: &mut Kiorg) {
         selected_entry.map_or_else(|| "File Preview".to_string(), |entry| entry.name.clone())
     };
 
-    new_center_popup_window(&truncate_text(&window_title, popup_content_width))
+    new_center_popup_window(&truncate_text(ctx, &window_title, popup_content_width))
         .max_size(popup_size)
         .min_size(popup_size)
         .open(&mut keep_open)

@@ -1,4 +1,4 @@
-use egui::{Align2, Ui};
+use egui::{Align2, Color32, Context, FontId, Ui};
 
 use crate::config::colors::AppColors;
 use crate::models::dir_entry::DirEntry;
@@ -12,6 +12,9 @@ const INTER_COLUMN_PADDING: f32 = 10.0; // Explicit padding between columns
 const MODIFIED_DATE_WIDTH: f32 = 120.0;
 const FILE_SIZE_WIDTH: f32 = 60.0;
 const SECONDARY_COLUMN_FONT_SIZE: f32 = 12.0;
+/// Font size used for the file/entry name text; keep in sync with the
+/// `FontId` passed to [`truncate_text_with_font`].
+const NAME_FONT_SIZE: f32 = 14.0;
 pub const ROW_HEIGHT: f32 = 20.0;
 
 /// Returns the name column rect and its width for a given row rect.
@@ -310,7 +313,7 @@ pub fn draw_entry_row(ui: &mut Ui, params: EntryRowParams<'_>) -> egui::Response
     };
 
     // --- Static name text ---
-    let name_text = truncate_text(&entry.name, name_width);
+    let name_text = truncate_text(ui.ctx(), &entry.name, name_width);
 
     let mut job = egui::text::LayoutJob {
         text: name_text.clone(),
@@ -407,7 +410,7 @@ pub fn draw_parent_entry_row(
     );
 
     // Name with truncation
-    let name_text = truncate_text(&entry.name, name_width);
+    let name_text = truncate_text(ui.ctx(), &entry.name, name_width);
     let name_color = if is_in_cut_clipboard {
         // Use error color (red) for cut files
         colors.error
@@ -431,57 +434,180 @@ pub fn draw_parent_entry_row(
 }
 
 #[must_use]
-pub fn truncate_text(text: &str, available_width: f32) -> String {
-    // Approximate width of a character in pixels
-    let char_width = 8.0;
-    let max_chars = (available_width / char_width) as usize;
-    let chars_cnt = text.chars().count();
+pub fn truncate_text(ctx: &Context, text: &str, available_width: f32) -> String {
+    truncate_text_with_font(
+        ctx,
+        text,
+        available_width,
+        &FontId::proportional(NAME_FONT_SIZE),
+    )
+}
 
-    if chars_cnt <= max_chars {
-        return text.replace('\n', "?");
+/// Middle-truncate `text` so it renders within `available_width` points when
+/// drawn with `font_id`, measuring with the actual egui fonts (which accounts
+/// for wide CJK glyphs, proportional advances and the UI zoom factor).
+#[must_use]
+pub fn truncate_text_with_font(
+    ctx: &Context,
+    text: &str,
+    available_width: f32,
+    font_id: &FontId,
+) -> String {
+    let measure = |s: &str| measure_text_width(ctx, s, font_id);
+    truncate_text_measured(text, available_width, "...", &measure)
+}
+
+/// Truncate `text` in the middle (keeping head and tail) so that the rendered
+/// width reported by `measure` stays within `available_width`. Text that
+/// already fits is returned unchanged, with newlines replaced by `?`.
+#[must_use]
+fn truncate_text_measured(
+    text: &str,
+    available_width: f32,
+    ellipsis: &str,
+    measure: &impl Fn(&str) -> f32,
+) -> String {
+    let text = text.replace('\n', "?");
+    if available_width <= 0.0 {
+        return String::new();
+    }
+    if measure(&text) <= available_width {
+        return text;
     }
 
-    let half_chars = max_chars / 2;
+    let chars: Vec<char> = text.chars().collect();
+    let build = |k: usize| -> String {
+        let head: String = chars.iter().take(k).collect();
+        let tail: String = chars.iter().skip(chars.len() - k).collect();
+        format!("{head}{ellipsis}{tail}")
+    };
 
-    let start = text.chars().take(half_chars).collect::<String>();
-    let end = text
-        .chars()
-        .skip(chars_cnt - half_chars)
-        .take(half_chars)
-        .map(|c| if c == '\n' { '?' } else { c })
-        .collect::<String>();
+    // Even the bare ellipsis does not fit: give up rather than overflow.
+    if measure(&build(0)) > available_width {
+        return String::new();
+    }
 
-    format!("{start}...{end}")
+    // Largest k such that head(k) + ellipsis + tail(k) still fits.
+    let mut lo = 0usize;
+    let mut hi = chars.len() / 2;
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if measure(&build(mid)) <= available_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    build(lo)
+}
+
+fn measure_text_width(ctx: &Context, text: &str, font_id: &FontId) -> f32 {
+    ctx.fonts_mut(|f| {
+        f.layout_no_wrap(text.to_owned(), font_id.clone(), Color32::WHITE)
+            .size()
+            .x
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Deterministic fake measurer: ASCII (and most Latin-1) glyphs are 8.0
+    /// points wide, CJK ideographs are 16.0 — mirroring how a proportional
+    /// font renders full-width glyphs at NAME_FONT_SIZE.
+    fn fake_measure(s: &str) -> f32 {
+        s.chars()
+            .map(|c| f32::from(char_is_wide(c)) * 8.0 + 8.0)
+            .sum()
+    }
+
+    fn char_is_wide(c: char) -> u8 {
+        u8::from((c as u32) >= 0x2E80)
+    }
+
     #[test]
-    fn test_truncate_text() {
-        assert_eq!(truncate_text("short", 100.0), "short");
+    fn test_truncate_text_fits() {
         assert_eq!(
-            truncate_text("this_is_a_very_long_filename.txt", 80.0),
-            "this_...e.txt"
+            truncate_text_measured("short", 100.0, "...", &fake_measure),
+            "short"
+        );
+        // Exactly fits: 4 chars * 8.0 = 32.0
+        assert_eq!(
+            truncate_text_measured("abcd", 32.0, "...", &fake_measure),
+            "abcd"
         );
     }
 
     #[test]
-    fn test_truncate_unicode() {
-        assert_eq!(
-            // set to 136.0 so it tries to subindex at the Narrow No-Break Space char
-            truncate_text("Screenshot 2025-04-21 at 2.45.13 AM.png", 136.0),
-            "Screensh...3\u{202f}AM.png"
+    fn test_truncate_text_ascii_middle() {
+        // 32 chars * 8.0 = 256.0 budget 80.0: head+ellipsis+tail must fit.
+        let out = truncate_text_measured(
+            "this_is_a_very_long_filename.txt",
+            80.0,
+            "...",
+            &fake_measure,
         );
+        assert_eq!(out, "thi...txt");
+        assert!(fake_measure(&out) <= 80.0);
+    }
+
+    #[test]
+    fn test_truncate_text_cjk_measured_not_counted() {
+        // Regression for the left-panel overflow: this name has only 23
+        // characters, so a char-count based budget (23 <= 25 for width 200.0
+        // at 8.0/char) would return it unchanged, but it renders ~280 points
+        // wide because 12 of its glyphs are full-width CJK.
+        let name = "会议纪要-163051-后端架构与工程化.md";
+        assert_eq!(name.chars().count(), 23);
+        assert!(fake_measure(name) > 200.0);
+
+        let out = truncate_text_measured(name, 200.0, "...", &fake_measure);
+        assert!(fake_measure(&out) <= 200.0, "truncated text must fit");
+        assert!(out.contains("..."));
+        assert!(out.starts_with('会'));
+        assert!(out.ends_with(".md"));
+    }
+
+    #[test]
+    fn test_truncate_text_zoom_scales_budget_consistently() {
+        // Zoom scales both the rendered glyphs and the available width by the
+        // same factor, so the fitted truncation must be identical.
+        let name = "授权凭证管理与内容标识生成-建表脚本-v2.sql";
+        let zoomed_measure = |s: &str| fake_measure(s) * 1.5;
+        let base = truncate_text_measured(name, 200.0, "...", &fake_measure);
+        let zoomed = truncate_text_measured(name, 200.0 * 1.5, "...", &zoomed_measure);
+        assert_eq!(base, zoomed);
     }
 
     #[test]
     fn test_truncate_with_newline() {
-        assert_eq!(truncate_text("file\nname", 100.0), "file?name");
         assert_eq!(
-            truncate_text("a_very_long_file\nname_that_will_be_truncated.txt", 80.0),
-            "a_ver...d.txt"
+            truncate_text_measured("file\nname", 100.0, "...", &fake_measure),
+            "file?name"
+        );
+        let out = truncate_text_measured(
+            "a_very_long_file\nname_that_will_be_truncated.txt",
+            80.0,
+            "...",
+            &fake_measure,
+        );
+        assert!(fake_measure(&out) <= 80.0);
+        assert!(out.contains("..."));
+    }
+
+    #[test]
+    fn test_truncate_text_degenerate() {
+        assert_eq!(truncate_text_measured("abc", 0.0, "...", &fake_measure), "");
+        // Even the bare ellipsis (3 * 8.0 = 24.0) does not fit.
+        assert_eq!(
+            truncate_text_measured("abc", 10.0, "...", &fake_measure),
+            ""
+        );
+        // Bare ellipsis exactly fits: nothing else we can show.
+        assert_eq!(
+            truncate_text_measured("abcdef", 24.0, "...", &fake_measure),
+            "..."
         );
     }
 }
