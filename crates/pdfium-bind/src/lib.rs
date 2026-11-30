@@ -5,11 +5,27 @@ extern crate link_cplusplus;
 use std::ffi::CString;
 use std::os::raw::c_void;
 use std::path::Path;
-use std::sync::Once;
+use std::sync::{Mutex, Once, OnceLock};
 
 mod ffi;
 
 static PDFIUM_INIT: Once = Once::new();
+
+// PDFium is not thread-safe unless locking callbacks are installed via
+// FPDF_SetLockingFunctions: concurrent calls corrupt its internal state and
+// crash with SIGSEGV/SIGABRT under load. kiorg renders PDFs from the UI
+// thread (preview popup) and from background preview-loading tasks at the
+// same time, so every entry point in this crate takes this global lock. It
+// is coarse, but it also covers concurrent access to distinct documents,
+// which installing PDFium locking callbacks would only partially protect.
+static PDFIUM_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn pdfium_guard() -> std::sync::MutexGuard<'static, ()> {
+    PDFIUM_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Cleanup old cached PDFium library files from the cache directory.
 pub fn cleanup_cache() {
@@ -64,6 +80,7 @@ pub struct PdfDocument {
 
 impl PdfDocument {
     pub fn open(path: &Path) -> Result<Self, String> {
+        let _lock = pdfium_guard();
         PDFIUM_INIT.call_once(|| unsafe {
             ffi::FPDF_InitLibrary();
         });
@@ -101,10 +118,12 @@ impl PdfDocument {
     }
 
     pub fn page_count(&self) -> isize {
+        let _lock = pdfium_guard();
         unsafe { ffi::FPDF_GetPageCount(self.doc) as isize }
     }
 
     pub fn get_pdf_version(&self) -> i32 {
+        let _lock = pdfium_guard();
         let mut file_version = 0;
         unsafe {
             ffi::FPDF_GetFileVersion(self.doc, &mut file_version);
@@ -113,6 +132,7 @@ impl PdfDocument {
     }
 
     pub fn get_metadata_value(&self, key: &str) -> Option<String> {
+        let _lock = pdfium_guard();
         let c_field = CString::new(key).ok()?;
 
         let mut buffer = vec![0u8; 256];
@@ -171,6 +191,7 @@ impl PdfDocument {
         }
     }
     pub fn render_page(&self, page_number: isize, dpi: f32) -> Result<(Vec<u8>, i32, i32), String> {
+        let _lock = pdfium_guard();
         let page = unsafe { ffi::FPDF_LoadPage(self.doc, page_number as i32) };
         if page.is_null() {
             return Err(format!("Failed to load page {}", page_number));
@@ -269,6 +290,7 @@ impl PdfDocument {
 
 impl Drop for PdfDocument {
     fn drop(&mut self) {
+        let _lock = pdfium_guard();
         unsafe {
             ffi::FPDF_CloseDocument(self.doc);
         }
