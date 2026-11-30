@@ -214,7 +214,7 @@ impl Kiorg {
         }
 
         // Validate the merged bindings and build the shortcut tree
-        if let Err(tree_error) = merged_shortcuts.rebuild() {
+        if let Err(tree_error) = merged_shortcuts.rebuild_tree() {
             return Err(KiorgError::ConfigError(
                 crate::config::ConfigError::ValueError(
                     tree_error,
