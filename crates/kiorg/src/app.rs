@@ -886,6 +886,35 @@ impl Kiorg {
     pub fn open_file(&mut self, path: PathBuf) {
         let path_clone = path.clone();
         self.open_file_internal(path, move || {
+            // Prefer an application resolved via the XDG mime-apps spec with
+            // shared-mime-info based detection: the fallback (xdg-open) uses
+            // legacy mimetype sniffing that misclassifies some files (e.g.
+            // text/markdown as text/plain) and opens the wrong application.
+            let app = mimeapps::get_apps_for_file(&path_clone).into_iter().next();
+            if let Some(app) = app {
+                // Strip desktop exec field codes (%f, %F, %u, %U, ...) and
+                // launch the command with the file path appended
+                let mut words = app
+                    .path
+                    .split_whitespace()
+                    .filter(|word| !word.starts_with('%'));
+                let Some(program) = words.next() else {
+                    return Err(format!(
+                        "No executable found in desktop entry: {}",
+                        app.path
+                    ));
+                };
+                let mut child = std::process::Command::new(program)
+                    .args(words)
+                    .arg(&path_clone)
+                    .spawn()
+                    .map_err(|e| format!("Failed to open file with '{}': {e}", app.name))?;
+                // Reap the child when it exits so it doesn't linger as a zombie
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(());
+            }
             open_that(&path_clone).map_err(|e| format!("Failed to open file: {e}"))
         });
     }
