@@ -138,9 +138,7 @@ fn main() -> Result<(), eframe::Error> {
         // A file chooser must not pop up an error dialog for a stale folder hint
         // from the calling application: fall back to the parent or $HOME instead.
         Some(kiorg::picker::initial_dir(
-            args.current_folder
-                .as_deref()
-                .or(args.directory.as_deref()),
+            args.current_folder.as_deref().or(args.directory.as_deref()),
         ))
     } else if let Some(dir) = args.directory {
         // Validate the provided directory

@@ -65,10 +65,13 @@ impl PickerConfig {
             .to_owned(),
         }
     }
-
     #[must_use]
     pub fn accept_text(&self) -> String {
-        match self.accept_label.as_deref().filter(|t| !t.trim().is_empty()) {
+        match self
+            .accept_label
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+        {
             // GTK-style mnemonics ("_Open") are common in portal requests
             Some(t) => t.replace('_', ""),
             None => match self.mode {
@@ -205,7 +208,10 @@ pub fn resolve_selection(
 /// Directory the picker starts in: the requested dir, else its parent, else `$HOME`, else ".".
 #[must_use]
 pub fn initial_dir(requested: Option<&Path>) -> PathBuf {
-    let usable = |p: &Path| p.is_dir().then(|| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    let usable = |p: &Path| {
+        p.is_dir()
+            .then(|| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+    };
     requested
         .and_then(usable)
         .or_else(|| requested.and_then(Path::parent).and_then(usable))
@@ -265,10 +271,10 @@ pub fn intercept(action: &ShortcutAction) -> Disposition {
 
 /// Leave the app with `paths` as the result.
 fn finish(app: &mut Kiorg, paths: Vec<PathBuf>) {
-    if let Some(state) = &app.picker {
-        if let Ok(mut slot) = state.result.lock() {
-            *slot = Some(paths);
-        }
+    if let Some(state) = &app.picker
+        && let Ok(mut slot) = state.result.lock()
+    {
+        *slot = Some(paths);
     }
     app.shutdown_requested = true;
 }
@@ -306,7 +312,13 @@ pub fn confirm(app: &mut Kiorg, highlighted: Option<PathBuf>, current_dir_only: 
         highlighted.or_else(|| tab.selected_entry().map(|e| e.meta.path.clone()))
     };
 
-    match resolve_selection(&config, &current_dir, highlighted.as_deref(), &marked, &name) {
+    match resolve_selection(
+        &config,
+        &current_dir,
+        highlighted.as_deref(),
+        &marked,
+        &name,
+    ) {
         Ok(paths) if config.mode == PickerMode::Save => confirm_save(app, paths),
         Ok(paths) => finish(app, paths),
         Err(msg) => app.notify_error(msg),
@@ -330,7 +342,9 @@ fn confirm_save(app: &mut Kiorg, mut paths: Vec<PathBuf>) {
         }
         app.notify_info(format!(
             "'{}' exists - confirm again to overwrite",
-            path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
+            path.file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default()
         ));
         return;
     }
@@ -549,7 +563,10 @@ mod tests {
         assert!(validate_name("..").is_err());
         assert!(validate_name("a/b").is_err());
         assert!(validate_name("a\nb").is_err());
-        assert_eq!(sanitize_name("/tmp/dir/report.pdf").as_deref(), Some("report.pdf"));
+        assert_eq!(
+            sanitize_name("/tmp/dir/report.pdf").as_deref(),
+            Some("report.pdf")
+        );
         assert_eq!(sanitize_name("/"), None);
     }
 
@@ -593,7 +610,10 @@ mod tests {
         fs::write(&file, b"").unwrap();
         let c = cfg(PickerMode::OpenDirectory, false);
 
-        assert_eq!(resolve_selection(&c, d.path(), Some(&sub), &[], "").unwrap(), vec![sub.clone()]);
+        assert_eq!(
+            resolve_selection(&c, d.path(), Some(&sub), &[], "").unwrap(),
+            vec![sub.clone()]
+        );
         // highlighted file or nothing -> current directory
         assert_eq!(
             resolve_selection(&c, d.path(), Some(&file), &[], "").unwrap(),
@@ -649,7 +669,10 @@ mod tests {
 
     #[test]
     fn interception() {
-        assert_eq!(intercept(&ShortcutAction::OpenDirectoryOrFile), Disposition::Activate);
+        assert_eq!(
+            intercept(&ShortcutAction::OpenDirectoryOrFile),
+            Disposition::Activate
+        );
         assert_eq!(intercept(&ShortcutAction::Exit), Disposition::Cancel);
         for a in [
             ShortcutAction::DeleteEntry,

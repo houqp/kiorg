@@ -997,11 +997,11 @@ impl Kiorg {
 
         // Save application state before shutting down. A file-chooser instance must not
         // overwrite the tabs of the user's regular Kiorg session.
-        if self.picker.is_none() {
-            if let Err(e) = self.save_app_state() {
-                self.toasts
-                    .error(format!("Failed to save application state: {e}"));
-            }
+        if self.picker.is_none()
+            && let Err(e) = self.save_app_state()
+        {
+            self.toasts
+                .error(format!("Failed to save application state: {e}"));
         }
 
         pdfium_bind::cleanup_cache();
