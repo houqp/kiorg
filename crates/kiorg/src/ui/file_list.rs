@@ -397,8 +397,6 @@ pub fn draw_parent_entry_row(
 
     let mut cursor = rect.left_top();
 
-    let name_width = rect.width() - ICON_WIDTH;
-
     cursor.x += draw_icon(
         ui,
         cursor,
@@ -408,6 +406,10 @@ pub fn draw_parent_entry_row(
         is_bookmarked,
         entry.is_symlink,
     );
+
+    // Budget by the space actually left after the icon advance, so the value
+    // stays correct whatever the icon advance is composed of.
+    let name_width = (rect.right() - cursor.x).max(0.0);
 
     // Name with truncation
     let name_text = truncate_text(ui.ctx(), &entry.name, name_width);
@@ -453,13 +455,24 @@ pub fn truncate_text_with_font(
     available_width: f32,
     font_id: &FontId,
 ) -> String {
-    let measure = |s: &str| measure_text_width(ctx, s, font_id);
+    let measure = |s: &str| {
+        ctx.fonts_mut(|f| {
+            f.layout_no_wrap(s.to_owned(), font_id.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+    };
     truncate_text_measured(text, available_width, "...", &measure)
 }
 
 /// Truncate `text` in the middle (keeping head and tail) so that the rendered
 /// width reported by `measure` stays within `available_width`. Text that
 /// already fits is returned unchanged, with newlines replaced by `?`.
+///
+/// Single pass: per-char widths are measured once into cumulative head/tail
+/// sums, then the largest split `k` keeping `head(k) + ellipsis + tail(k)`
+/// within budget is read off directly. Cross-glyph shaping is ignored, which
+/// is negligible for file-name text.
 #[must_use]
 fn truncate_text_measured(
     text: &str,
@@ -475,38 +488,39 @@ fn truncate_text_measured(
         return text;
     }
 
-    let chars: Vec<char> = text.chars().collect();
-    let build = |k: usize| -> String {
-        let head: String = chars.iter().take(k).collect();
-        let tail: String = chars.iter().skip(chars.len() - k).collect();
-        format!("{head}{ellipsis}{tail}")
-    };
-
-    // Even the bare ellipsis does not fit: give up rather than overflow.
-    if measure(&build(0)) > available_width {
+    let ellipsis_width = measure(ellipsis);
+    let budget = available_width - ellipsis_width;
+    if budget < 0.0 {
+        // Even the bare ellipsis does not fit: give up rather than overflow.
         return String::new();
     }
 
-    // Largest k such that head(k) + ellipsis + tail(k) still fits.
-    let mut lo = 0usize;
-    let mut hi = chars.len() / 2;
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        if measure(&build(mid)) <= available_width {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    build(lo)
-}
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut buf = [0u8; 4];
+    let widths: Vec<f32> = chars
+        .iter()
+        .map(|c| measure(c.encode_utf8(&mut buf)))
+        .collect();
 
-fn measure_text_width(ctx: &Context, text: &str, font_id: &FontId) -> f32 {
-    ctx.fonts_mut(|f| {
-        f.layout_no_wrap(text.to_owned(), font_id.clone(), Color32::WHITE)
-            .size()
-            .x
-    })
+    // prefix[i] / suffix[i] = rendered width of the first / last i chars.
+    let mut prefix = vec![0.0f32; n + 1];
+    let mut suffix = vec![0.0f32; n + 1];
+    for i in 0..n {
+        prefix[i + 1] = prefix[i] + widths[i];
+        suffix[i + 1] = suffix[i] + widths[n - 1 - i];
+    }
+
+    // Largest k such that head(k) + ellipsis + tail(k) still fits.
+    let max_k = n / 2;
+    let mut k = 0usize;
+    while k < max_k && prefix[k + 1] + suffix[k + 1] <= budget {
+        k += 1;
+    }
+
+    let head: String = chars[..k].iter().collect();
+    let tail: String = chars[n - k..].iter().collect();
+    format!("{head}{ellipsis}{tail}")
 }
 
 #[cfg(test)]
