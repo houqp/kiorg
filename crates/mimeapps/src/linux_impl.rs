@@ -274,6 +274,14 @@ fn parse_desktop_file(path: &Path) -> Option<AppInfo> {
             continue;
         }
 
+        // `Hidden=true` marks the entry as deleted for this user: never
+        // launch it, and let candidate resolution fall through to the next
+        // handler. (`NoDisplay=true` only hides it from menus, so it stays
+        // launchable.)
+        if line.strip_prefix("Hidden=") == Some("true") {
+            return None;
+        }
+
         if line.starts_with("Name=") && name.is_none() {
             name = Some(line[5..].to_string());
         }
@@ -425,36 +433,48 @@ pub fn get_apps_for_file_linux(path: &Path) -> Vec<AppInfo> {
 
 /// Resolve the user-configured default application for `path` per the XDG
 /// mime-apps spec: walk mimeapps.list candidates in precedence order and
-/// return the first entry from `[Default Applications]` whose desktop file
-/// exists. Removals from higher-precedence files suppress defaults from
-/// lower-precedence ones. Unlike [`get_apps_for_file_linux`], added
-/// associations and MIME-discovered handlers are never considered — callers
-/// may fall back to [`get_apps_for_file_linux`] when this returns `None`.
+/// return the first entry from `[Default Applications]` that is still
+/// effectively associated with the MIME type and whose desktop file exists.
+///
+/// Effective association is computed by merging `[Default Applications]` and
+/// `[Added Associations]` across all candidates while applying removals:
+/// removals from a higher-precedence file (or the same file) suppress both
+/// same-file and lower-precedence associations. Added associations and
+/// MIME-discovered handlers are never chosen as the default — callers may
+/// fall back to [`get_apps_for_file_linux`] when this returns `None`.
 pub fn get_default_app_for_file_linux(path: &Path) -> Option<AppInfo> {
     let mimetype = FileType::try_from_file(path)
         .ok()
         .and_then(|ft| ft.media_types().first().map(|s| s.to_string()))
         .unwrap_or_else(|| "application/octet-stream".to_string());
 
-    let mut removed_all = HashSet::new();
+    let mut removed = HashSet::new();
+    let mut associated = HashSet::new();
+    let mut default_candidates: Vec<String> = Vec::new();
 
     for mimeapps_path in get_mimeapps_paths() {
-        let (defaults, _added, removed) = parse_mimeapps_file(&mimeapps_path, &mimetype);
+        let (defaults, added, removals) = parse_mimeapps_file(&mimeapps_path, &mimetype);
 
-        for desktop_id in defaults {
-            if removed_all.contains(&desktop_id) {
-                continue;
-            }
-            if let Some(desktop_path) = find_desktop_file(&desktop_id)
-                && let Some(app_info) = parse_desktop_file(&desktop_path)
-            {
-                return Some(app_info);
+        // Removals apply to same-file and lower-precedence associations.
+        removed.extend(removals);
+        for desktop_id in defaults.iter().chain(added.iter()) {
+            if !removed.contains(desktop_id) {
+                associated.insert(desktop_id.clone());
             }
         }
+        for desktop_id in defaults {
+            if associated.contains(&desktop_id) && !default_candidates.contains(&desktop_id) {
+                default_candidates.push(desktop_id);
+            }
+        }
+    }
 
-        // Removals from higher-precedence files suppress defaults from
-        // lower-precedence ones.
-        removed_all.extend(removed);
+    for desktop_id in default_candidates {
+        if let Some(desktop_path) = find_desktop_file(&desktop_id)
+            && let Some(app_info) = parse_desktop_file(&desktop_path)
+        {
+            return Some(app_info);
+        }
     }
 
     None
@@ -634,14 +654,15 @@ image/jpeg=gimp.desktop;gthumb.desktop;eog.desktop;
         fs::create_dir_all(data_home.join("applications")).unwrap();
 
         // Desktop entries
-        for (id_str, name) in [
-            ("evince_default.desktop", "Evince Default"),
-            ("okular_added.desktop", "Okular Added"),
-            ("foo_removed.desktop", "Foo Removed"),
+        for (id_str, name, extra) in [
+            ("evince_default.desktop", "Evince Default", ""),
+            ("okular_added.desktop", "Okular Added", ""),
+            ("foo_removed.desktop", "Foo Removed", ""),
+            ("foo_hidden.desktop", "Foo Hidden", "Hidden=true\n"),
         ] {
             fs::write(
                 data_home.join("applications").join(id_str),
-                format!("[Desktop Entry]\nName={name}\nExec={id_str} %f\n"),
+                format!("[Desktop Entry]\nName={name}\n{extra}Exec={id_str} %f\n"),
             )
             .unwrap();
         }
@@ -653,14 +674,21 @@ image/jpeg=gimp.desktop;gthumb.desktop;eog.desktop;
         )
         .unwrap();
 
-        // Generic file: html default removed by the higher-precedence file
-        // above... (removed lives here per scenario below), plus an
-        // added-only type that must never become a default.
+        // Generic file: same-file removal of the first pdf default, html
+        // default candidates, an added-only type that must never become a
+        // default, and a png chain exercising Hidden=true and same-file
+        // removal skips.
         fs::write(
             config_home.join("mimeapps.list"),
-            "[Default Applications]\napplication/pdf=foo_removed.desktop\ntext/html=foo_removed.desktop;okular_added.desktop\n\n[Added Associations]\napplication/octet-stream=okular_added.desktop\n",
+            "[Default Applications]\napplication/pdf=foo_removed.desktop\ntext/html=foo_removed.desktop;okular_added.desktop\nimage/png=foo_hidden.desktop;foo_removed.desktop;okular_added.desktop\n\n[Removed Associations]\nimage/png=foo_removed.desktop\n\n[Added Associations]\napplication/octet-stream=okular_added.desktop\n",
         )
         .unwrap();
+
+        // Isolate system XDG dirs: an inherited /etc/xdg or /usr/share
+        // mimeapps.list could otherwise register a default for the
+        // octet-stream assertion below.
+        let sys_dirs = temp.join("sysdirs");
+        fs::create_dir_all(&sys_dirs).unwrap();
 
         // SAFETY: nextest runs every test in its own process, so mutating the
         // process environment here cannot race with other tests (CI and local
@@ -668,6 +696,8 @@ image/jpeg=gimp.desktop;gthumb.desktop;eog.desktop;
         unsafe {
             std::env::set_var("XDG_CONFIG_HOME", &config_home);
             std::env::set_var("XDG_DATA_HOME", &data_home);
+            std::env::set_var("XDG_CONFIG_DIRS", &sys_dirs);
+            std::env::set_var("XDG_DATA_DIRS", &sys_dirs);
             std::env::set_var("XDG_CURRENT_DESKTOP", "example");
         }
 
@@ -690,6 +720,13 @@ image/jpeg=gimp.desktop;gthumb.desktop;eog.desktop;
         let html = temp.join("probe.html");
         fs::write(&html, b"<html></html>").unwrap();
         let app = get_default_app_for_file_linux(&html).expect("html default should resolve");
+        assert_eq!(app.name, "Okular Added");
+
+        // Same-file removal + Hidden=true: the png candidates skip the hidden
+        // entry, then the removed one, and land on the next candidate.
+        let png = temp.join("probe.png");
+        fs::write(&png, b"\x89PNG\r\n\x1a\nminimal").unwrap();
+        let app = get_default_app_for_file_linux(&png).expect("png default should resolve");
         assert_eq!(app.name, "Okular Added");
 
         // Added-only type never becomes a default.

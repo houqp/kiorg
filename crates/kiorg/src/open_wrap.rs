@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::Path;
 
 #[cfg(not(any(test, feature = "testing")))]
@@ -10,9 +11,10 @@ pub use open::{that as open_that, with as open_with};
 /// name, `%k` desktop-file path) and deprecated ones are dropped; `%%`
 /// collapses to `%`; unknown `%`-prefixed tokens are kept literally. When the
 /// value has no file field code at all, `file` is appended so the handler
-/// still receives it. Returns `None` when nothing launchable remains
-/// (unbalanced quotes or no tokens at all).
-pub fn parse_desktop_exec(exec: &str, file: &Path) -> Option<(String, Vec<String>)> {
+/// still receives it. The file path is kept as an [`OsString`] verbatim —
+/// Linux filenames may contain non-UTF-8 bytes. Returns `None` when nothing
+/// launchable remains (unbalanced quotes or no tokens at all).
+pub fn parse_desktop_exec(exec: &str, file: &Path) -> Option<(OsString, Vec<OsString>)> {
     const FILE_FIELD_CODES: [&str; 4] = ["%f", "%F", "%u", "%U"];
     const DROPPED_FIELD_CODES: [&str; 9] = ["%d", "%D", "%n", "%N", "%i", "%c", "%k", "%v", "%m"];
 
@@ -20,22 +22,22 @@ pub fn parse_desktop_exec(exec: &str, file: &Path) -> Option<(String, Vec<String
     if tokens.is_empty() {
         return None;
     }
-    let file_str = file.to_string_lossy().into_owned();
+    let file_os = file.as_os_str().to_owned();
 
     let mut fields = Vec::with_capacity(tokens.len());
     let mut expanded_file = false;
     for token in tokens {
         if FILE_FIELD_CODES.contains(&token.as_str()) {
-            fields.push(file_str.clone());
+            fields.push(file_os.clone());
             expanded_file = true;
         } else if DROPPED_FIELD_CODES.contains(&token.as_str()) {
             // Needs launch context or deprecated: drop it.
         } else {
-            fields.push(token.replace("%%", "%"));
+            fields.push(token.replace("%%", "%").into());
         }
     }
     if !expanded_file {
-        fields.push(file_str);
+        fields.push(file_os);
     }
 
     let mut parts = fields.into_iter();
@@ -131,28 +133,26 @@ mod tests {
         Path::new("/tmp/report.md")
     }
 
+    fn os(s: &str) -> OsString {
+        OsString::from(s)
+    }
+
     #[test]
     fn test_parse_desktop_exec_expands_file_codes_in_place() {
         // Regression: the file argument must expand at the field code's
         // original position, not be appended at the end (`vim %f +42`).
         assert_eq!(
             parse_desktop_exec("vim %f +42", f()),
-            Some((
-                "vim".to_string(),
-                vec!["/tmp/report.md".to_string(), "+42".to_string()]
-            ))
+            Some((os("vim"), vec![os("/tmp/report.md"), os("+42")]))
         );
         assert_eq!(
             parse_desktop_exec("code %u", f()),
-            Some(("code".to_string(), vec!["/tmp/report.md".to_string()]))
+            Some((os("code"), vec![os("/tmp/report.md")]))
         );
         // Multiple file codes each expand.
         assert_eq!(
             parse_desktop_exec("app %f %F", f()),
-            Some((
-                "app".to_string(),
-                vec!["/tmp/report.md".to_string(), "/tmp/report.md".to_string()]
-            ))
+            Some((os("app"), vec![os("/tmp/report.md"), os("/tmp/report.md")]))
         );
     }
 
@@ -162,7 +162,7 @@ mod tests {
         // no file code left, the file is appended so the handler still gets it.
         assert_eq!(
             parse_desktop_exec("app %i %c %k", f()),
-            Some(("app".to_string(), vec!["/tmp/report.md".to_string()]))
+            Some((os("app"), vec![os("/tmp/report.md")]))
         );
     }
 
@@ -171,20 +171,13 @@ mod tests {
         assert_eq!(
             parse_desktop_exec("firefox --new-window %u", f()),
             Some((
-                "firefox".to_string(),
-                vec!["--new-window".to_string(), "/tmp/report.md".to_string()]
+                os("firefox"),
+                vec![os("--new-window"), os("/tmp/report.md")]
             ))
         );
         assert_eq!(
             parse_desktop_exec("vi -c \"set nu\" %f", f()),
-            Some((
-                "vi".to_string(),
-                vec![
-                    "-c".to_string(),
-                    "set nu".to_string(),
-                    "/tmp/report.md".to_string()
-                ]
-            ))
+            Some((os("vi"), vec![os("-c"), os("set nu"), os("/tmp/report.md")]))
         );
     }
 
@@ -194,10 +187,7 @@ mod tests {
         // program name, with the quote included.
         assert_eq!(
             parse_desktop_exec("\"/opt/My Editor/editor\" %f", f()),
-            Some((
-                "/opt/My Editor/editor".to_string(),
-                vec!["/tmp/report.md".to_string()]
-            ))
+            Some((os("/opt/My Editor/editor"), vec![os("/tmp/report.md")]))
         );
     }
 
@@ -205,17 +195,11 @@ mod tests {
     fn test_parse_desktop_exec_escaped_quotes_and_percent() {
         assert_eq!(
             parse_desktop_exec("app \"a \\\"b\\\" c\" %u", f()),
-            Some((
-                "app".to_string(),
-                vec!["a \"b\" c".to_string(), "/tmp/report.md".to_string()]
-            ))
+            Some((os("app"), vec![os("a \"b\" c"), os("/tmp/report.md")]))
         );
         assert_eq!(
             parse_desktop_exec("app --fmt=100%% %u", f()),
-            Some((
-                "app".to_string(),
-                vec!["--fmt=100%".to_string(), "/tmp/report.md".to_string()]
-            ))
+            Some((os("app"), vec![os("--fmt=100%"), os("/tmp/report.md")]))
         );
     }
 
@@ -226,34 +210,27 @@ mod tests {
         assert_eq!(
             parse_desktop_exec("app --label %% %f", f()),
             Some((
-                "app".to_string(),
-                vec![
-                    "--label".to_string(),
-                    "%".to_string(),
-                    "/tmp/report.md".to_string()
-                ]
+                os("app"),
+                vec![os("--label"), os("%"), os("/tmp/report.md")]
             ))
         );
         // Flatpak-style forwarding markers are ordinary tokens and survive.
         assert_eq!(
             parse_desktop_exec("flatpak run --command=vim org.vim.Vi %f", f()),
             Some((
-                "flatpak".to_string(),
+                os("flatpak"),
                 vec![
-                    "run".to_string(),
-                    "--command=vim".to_string(),
-                    "org.vim.Vi".to_string(),
-                    "/tmp/report.md".to_string()
+                    os("run"),
+                    os("--command=vim"),
+                    os("org.vim.Vi"),
+                    os("/tmp/report.md")
                 ]
             ))
         );
         // Unknown %-tokens are kept literally rather than guessed away.
         assert_eq!(
             parse_desktop_exec("app --weird=%x", f()),
-            Some((
-                "app".to_string(),
-                vec!["--weird=%x".to_string(), "/tmp/report.md".to_string()]
-            ))
+            Some((os("app"), vec![os("--weird=%x"), os("/tmp/report.md")]))
         );
     }
 
@@ -261,7 +238,7 @@ mod tests {
     fn test_parse_desktop_exec_appends_without_field_code() {
         assert_eq!(
             parse_desktop_exec("make-thumb", f()),
-            Some(("make-thumb".to_string(), vec!["/tmp/report.md".to_string()]))
+            Some((os("make-thumb"), vec![os("/tmp/report.md")]))
         );
     }
 
