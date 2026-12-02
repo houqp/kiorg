@@ -201,26 +201,27 @@ impl Kiorg {
     ) -> Result<Self, KiorgError> {
         let config = config::load_config_with_override(config_dir_override.as_deref())?;
 
+        // Apply user-configured font zoom before any UI is rendered
+        if let Some(font) = &config.font
+            && let Some(zoom) = font.zoom
+        {
+            cc.egui_ctx.set_zoom_factor(zoom);
+        }
+
         // Create merged shortcuts: start with defaults and apply user overrides
         let mut merged_shortcuts = config::shortcuts::default_shortcuts();
         if let Some(user_shortcuts) = &config.shortcuts {
-            // Apply user shortcuts over defaults - replace existing shortcuts for these actions
+            // Apply user shortcuts over defaults - replace existing shortcuts for
+            // these actions. Updates are deferred so that swapping the bindings of
+            // two actions doesn't conflict with the not-yet-overridden defaults;
+            // the tree is validated and rebuilt once, after all overrides.
             for (action, shortcuts_list) in user_shortcuts {
-                if let Err(shortcut_error) =
-                    merged_shortcuts.set_shortcuts(*action, shortcuts_list.clone())
-                {
-                    return Err(KiorgError::ConfigError(
-                        crate::config::ConfigError::ValueError(
-                            shortcut_error,
-                            std::path::PathBuf::from("__merged_shortcuts__"),
-                        ),
-                    ));
-                }
+                merged_shortcuts.set_shortcuts_deferred(*action, shortcuts_list.clone());
             }
         }
 
-        // Ensure the shortcut tree is built after merging
-        if let Err(tree_error) = merged_shortcuts.ensure_tree_built() {
+        // Validate the merged bindings and build the shortcut tree
+        if let Err(tree_error) = merged_shortcuts.rebuild_tree() {
             return Err(KiorgError::ConfigError(
                 crate::config::ConfigError::ValueError(
                     tree_error,
@@ -341,6 +342,8 @@ impl Kiorg {
             plugin_manager,
             inline_rename: None,
         };
+
+        crate::ui::preview::mesh::init_wgpu(cc);
 
         app.refresh_entries();
         Ok(app)

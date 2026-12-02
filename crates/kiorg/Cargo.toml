@@ -1,8 +1,8 @@
 [package]
 name = "kiorg"
-version = "1.6.2"
+version = "1.7.0"
 edition = "2024"
-rust-version = "1.87"
+rust-version = "1.97.1"
 authors = ["houqp"]
 repository = "https://github.com/houqp/kiorg"
 description = "A hacker's file manager with VIM inspired keybind"
@@ -32,28 +32,28 @@ egui = { version = "0.34", features = ["rayon", "color-hex"] }
 font-kit = "0"
 chrono = "0"
 humansize = "2.1.3"
-toml = "0"
+toml = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rmp-serde = "1.1"
-dirs = "6"
+dirs = "7"
 open = "5"
-clap = { version = "4.5.1", features = ["derive", "env"] }
-notify = "8"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+notify = "9"
 egui_extras = { version = "0.34", features = ["all_loaders", "syntect"] }
 
-rkyv = { version = "0.8.13", features = ["bytecheck", "std"] }
-bytecheck = "0.8.0"
+rkyv = { version = "0.8.18", features = ["bytecheck", "std"] }
+bytecheck = "0.8.3"
 
-rbook = { version = "0.7.1", default-features = false }
-file_type = "0"
+rbook = { version = "0.7.13", default-features = false }
+file_type = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 nucleo = "0.5.0"
 uuid = { version = "1.0", features = ["v4", "serde"] }
 regex = "1"
-snafu = "0.8"
-zip = { version = "6", default-features = false, features = [
+snafu = "0.9"
+zip = { version = "9", default-features = false, features = [
     "aes-crypto",
     "bzip2",
     "deflate64",
@@ -66,10 +66,10 @@ zip = { version = "6", default-features = false, features = [
     # "xz",
 ] }
 
-self_update = { version = "0.42", features = ["rustls"] }
+self_update = { version = "1.3", features = ["rustls"] }
 self-replace = "1"
 tempfile = "3"
-ureq = "2"
+ureq = "3"
 semver = "1.0"
 
 # code highlight
@@ -88,7 +88,7 @@ bzip2 = "0.6"
 
 # image handling
 image = { version = "0" }
-image-extras = { git = "https://github.com/image-rs/image-extras.git", rev = "fbf3e82f9646cd63e5e6e9dc0555bb781fc5dcd4" }
+image-extras = { git = "https://github.com/image-rs/image-extras.git", rev = "5bd13ba53dc17e0e24af991cca849161427f863a" }
 kamadak-exif = "0"
 
 # video handling
@@ -97,20 +97,27 @@ rayon = { workspace = true }
 
 egui_nerdfonts = { git = "https://github.com/houqp/egui_nerdfonts", rev = "634cab63aee8c8ade07d6ea5205702d1af40ffa3" }
 ahash = "0.8"
+bytemuck = { version = "1", features = ["derive"] }
+
+# mesh preview loaders (3MF triangles, STEP B-rep tessellation)
+# lib3mf-core 0.4 exposes glam 0.31 matrices. A newer glam is a different type.
+glam = "0.31"
+lib3mf-core = "0.4"
+truck-stepio = "0.3"
+truck-meshalgo = { version = "0.4", default-features = false, features = ["tessellation"] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 egui_term = { git = "https://github.com/houqp/egui_term.git", rev = "c662ba0df76684cf15a15276be90d33c9efa348a" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.5.2"
-objc2-app-kit = { version = "0.2.2", features = ["NSWorkspace", "NSRunningApplication"] }
-objc2-foundation = { version = "0.2.2", features = ["NSURL", "NSString", "NSArray", "NSFileManager"] }
-objc2-uniform-type-identifiers = { version = "0.2.2", features = ["UTType"] }
-pdfium-bind = { path = "../pdfium-bind", default-features = false, features = ["static"] }
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", features = ["NSWorkspace", "NSRunningApplication"] }
+objc2-foundation = { version = "0.3.2", features = ["NSURL", "NSString", "NSArray", "NSFileManager"] }
+pdfium-bind = { path = "../pdfium-bind", features = ["static"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 # we don't have static pdfium build for windows and linux yet, embed dynamic lib to workaround
-pdfium-bind = { path = "../pdfium-bind" }
+pdfium-bind = { path = "../pdfium-bind", features = ["libloading"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61.2", features = [
@@ -129,10 +136,11 @@ harness = false
 path = "benches/top_banner_bench.rs"
 
 [dev-dependencies]
-criterion = "0.5"
+criterion = "0.8"
 egui_kittest = { version = "0.34", features = ["eframe"] }
 kiorg = { path = ".", features = ["testing"] }
-windows-sys = { version = "0.61.0", features = [
+truck-modeling = "0.6"
+windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
 ] }

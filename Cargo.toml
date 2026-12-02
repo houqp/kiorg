@@ -11,9 +11,7 @@ default-members = ["crates/kiorg"]
 resolver = "2"
 
 [workspace.dependencies]
-kiorg_plugin = { path = "crates/kiorg_plugin" }
-mimeapps = { path = "crates/mimeapps" }
-ffmpeg-sidecar = "2.4.0"
+ffmpeg-sidecar = "2.7.1"
 rayon = "1"
 
 [profile.release]

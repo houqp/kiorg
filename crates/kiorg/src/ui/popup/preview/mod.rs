@@ -149,7 +149,9 @@ pub fn handle_show_file_popup(app: &mut Kiorg, ctx: &egui::Context) {
                 cancel_sender,
             ))));
         }
-        crate::ui::preview::zip_extensions!() | crate::ui::preview::tar_extensions!() => {
+        crate::ui::preview::zip_extensions!()
+        | crate::ui::preview::tar_extensions!()
+        | crate::ui::preview::mesh_extensions!() => {
             app.show_popup = Some(PopupType::Preview);
         }
         crate::ui::preview::video_extensions!() => {
@@ -210,7 +212,7 @@ pub fn draw(ctx: &Context, app: &mut Kiorg) {
         selected_entry.map_or_else(|| "File Preview".to_string(), |entry| entry.name.clone())
     };
 
-    new_center_popup_window(&truncate_text(&window_title, popup_content_width))
+    new_center_popup_window(&truncate_text(ctx, &window_title, popup_content_width))
         .max_size(popup_size)
         .min_size(popup_size)
         .open(&mut keep_open)
@@ -299,6 +301,15 @@ fn render_content(
                 .show(ui, |ui| {
                     crate::ui::preview::tar::render(ui, tar_entries, colors);
                 });
+        }
+        PreviewContent::Mesh(mesh_meta) => {
+            crate::ui::preview::mesh::render(
+                ui,
+                mesh_meta,
+                colors,
+                available_width,
+                available_height,
+            );
         }
         PreviewContent::PluginPreview { components } => {
             crate::ui::preview::plugin::render(

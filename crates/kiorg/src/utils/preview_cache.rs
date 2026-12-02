@@ -47,10 +47,10 @@ mod imp {
     }
 
     pub fn purge_cache_dir() {
-        if let Some(dir) = get_cache_dir() {
-            if dir.exists() {
-                let _ = fs::remove_dir_all(dir);
-            }
+        if let Some(dir) = get_cache_dir()
+            && dir.exists()
+        {
+            let _ = fs::remove_dir_all(dir);
         }
     }
 }
@@ -84,14 +84,15 @@ pub fn delete_previews_for_path(path: &std::path::Path) {
         if hash_hex.len() >= 2 {
             d.push(&hash_hex[0..2]);
         }
-        if d.exists() && d.is_dir() {
-            if let Ok(entries) = fs::read_dir(d) {
-                for entry in entries.flatten() {
-                    if let Some(file_name) = entry.file_name().to_str() {
-                        if file_name.starts_with(&prefix) {
-                            let _ = fs::remove_file(entry.path());
-                        }
-                    }
+        if d.exists()
+            && d.is_dir()
+            && let Ok(entries) = fs::read_dir(d)
+        {
+            for entry in entries.flatten() {
+                if let Some(file_name) = entry.file_name().to_str()
+                    && file_name.starts_with(&prefix)
+                {
+                    let _ = fs::remove_file(entry.path());
                 }
             }
         }
@@ -113,10 +114,10 @@ pub fn save_preview(
     cached: &CachedPreviewContent,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = get_cache_path(key) {
-        if let Some(parent) = path.parent() {
-            if !parent.exists() {
-                fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent)?;
         }
         let bytes = rkyv::to_bytes::<Error>(cached)?;
         atomic_write(&path, &bytes)?;
@@ -165,12 +166,35 @@ mod tests {
 
     #[test]
     fn test_calculate_cache_key() {
+        // ahash output is not stable across crate versions or CPU features, so
+        // the key is checked by its parts instead of a fixed digest.
         let entry = DirEntryMeta {
             path: PathBuf::from("/tmp/test.txt"),
             modified: SystemTime::UNIX_EPOCH,
         };
         let key = calculate_cache_key(&entry);
-        assert_eq!(key, "f32edd2249c84742.0");
+        assert_eq!(key, calculate_cache_key(&entry));
+
+        let (path_hash, mtime) = key.split_once('.').expect("key has a mtime suffix");
+        assert_eq!(mtime, "0");
+        assert!(path_hash.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            u64::from_str_radix(path_hash, 16).expect("path hash is valid hex"),
+            calculate_path_hash(&entry.path)
+        );
+
+        let other_path = DirEntryMeta {
+            path: PathBuf::from("/tmp/other.txt"),
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        assert_ne!(calculate_cache_key(&other_path), key);
+
+        let later = DirEntryMeta {
+            path: entry.path.clone(),
+            modified: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1),
+        };
+        let later_key = calculate_cache_key(&later);
+        assert_eq!(later_key, format!("{path_hash}.{}", 1_000_000_000u64));
     }
 
     #[test]

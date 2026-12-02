@@ -117,6 +117,15 @@ pub fn draw(app: &mut Kiorg, _ctx: &egui::Context, ui: &mut Ui, width: f32, heig
                     Some(PreviewContent::Directory(entries)) => {
                         preview::directory::render(ui, entries, colors);
                     }
+                    Some(PreviewContent::Mesh(mesh_meta)) => {
+                        preview::mesh::render(
+                            ui,
+                            mesh_meta,
+                            colors,
+                            available_width,
+                            available_height,
+                        );
+                    }
                     None => {
                         // No file selected or preview not loaded yet
                         preview::text::render_empty(ui, colors);

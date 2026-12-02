@@ -5,8 +5,9 @@ use egui::Key;
 use kiorg::models::preview_content::PreviewContent;
 use tempfile::tempdir;
 use ui_test_helpers::{
-    create_harness, create_test_image, create_test_pdf, create_test_tar, create_test_video,
-    create_test_zip, wait_for_condition, wait_for_condition_with_timeout,
+    create_harness, create_test_3mf, create_test_image, create_test_pdf, create_test_step,
+    create_test_stl, create_test_tar, create_test_video, create_test_zip, wait_for_condition,
+    wait_for_condition_with_timeout,
 };
 
 /// Test for text preview of regular text files
@@ -451,5 +452,112 @@ fn test_pdf_page_count_in_preview_content() {
         _other => {
             panic!("PDF expected");
         }
+    }
+}
+
+/// Test that STL files load as a mesh preview
+#[test]
+fn test_stl_preview() {
+    let temp_dir = tempdir().unwrap();
+    let stl_path = temp_dir.path().join("mesh.stl");
+    create_test_stl(&stl_path);
+
+    let mut harness = create_harness(&temp_dir);
+    harness.key_press(Key::J);
+    harness.step();
+
+    wait_for_condition(|| {
+        harness.step();
+        matches!(
+            harness.state().preview_content.as_ref(),
+            Some(PreviewContent::Mesh(_))
+        )
+    });
+
+    match &harness.state().preview_content {
+        Some(PreviewContent::Mesh(mesh_meta)) => {
+            assert_eq!(mesh_meta.format, "STL (Binary)");
+            assert_eq!(
+                mesh_meta.triangle_count,
+                kiorg::models::preview_content::TriangleCount::Exact(4)
+            );
+            assert_eq!(mesh_meta.displayed_triangles(), 4);
+            assert_eq!(mesh_meta.vertices.len(), 4 * 3);
+            assert!(!mesh_meta.is_truncated());
+        }
+        Some(other) => panic!("Preview content should be Mesh variant, got {other:?}"),
+        None => panic!("Preview content should not be None"),
+    }
+}
+
+/// Test that 3MF files load as a mesh preview
+#[test]
+fn test_3mf_preview() {
+    let temp_dir = tempdir().unwrap();
+    let path = temp_dir.path().join("mesh.3mf");
+    create_test_3mf(&path);
+
+    let mut harness = create_harness(&temp_dir);
+    harness.key_press(Key::J);
+    harness.step();
+
+    wait_for_condition(|| {
+        harness.step();
+        matches!(
+            harness.state().preview_content.as_ref(),
+            Some(PreviewContent::Mesh(_))
+        )
+    });
+
+    match &harness.state().preview_content {
+        Some(PreviewContent::Mesh(mesh_meta)) => {
+            assert_eq!(mesh_meta.format, "3MF");
+            assert_eq!(
+                mesh_meta.triangle_count,
+                kiorg::models::preview_content::TriangleCount::Exact(1)
+            );
+            assert_eq!(mesh_meta.vertices.len(), 3);
+        }
+        Some(other) => panic!("Preview content should be Mesh variant, got {other:?}"),
+        None => panic!("Preview content should not be None"),
+    }
+}
+
+/// Test that STEP files load as a tessellated mesh preview
+#[test]
+fn test_step_preview() {
+    let temp_dir = tempdir().unwrap();
+    let path = temp_dir.path().join("mesh.step");
+    create_test_step(&path);
+
+    let mut harness = create_harness(&temp_dir);
+    harness.key_press(Key::J);
+    harness.step();
+
+    wait_for_condition_with_timeout(
+        || {
+            harness.step();
+            matches!(
+                harness.state().preview_content.as_ref(),
+                Some(PreviewContent::Mesh(_))
+            )
+        },
+        std::time::Duration::from_secs(10),
+    );
+
+    match &harness.state().preview_content {
+        Some(PreviewContent::Mesh(mesh_meta)) => {
+            assert_eq!(mesh_meta.format, "STEP");
+            assert!(
+                matches!(
+                    mesh_meta.triangle_count,
+                    kiorg::models::preview_content::TriangleCount::Exact(n) if n >= 12
+                ),
+                "expected tessellated cube, got {:?}",
+                mesh_meta.triangle_count
+            );
+        }
+        Some(other) => panic!("Preview content should be Mesh variant, got {other:?}"),
+        None => panic!("Preview content should not be None"),
     }
 }

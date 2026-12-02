@@ -132,6 +132,12 @@ fn main() -> Result<(), eframe::Error> {
             // Configure fonts for proper emoji and system font rendering
             kiorg::font::configure_egui_fonts(&cc.egui_ctx);
 
+            // Clear egui's builtin quit shortcut (Cmd/Ctrl+Q). On Linux COMMAND
+            // maps to Ctrl, which would preempt kiorg's own Ctrl+Q binding
+            // (CloseCurrentTab) before the app ever sees the key.
+            #[cfg(not(target_os = "macos"))]
+            cc.egui_ctx.options_mut(|o| o.quit_shortcuts.clear());
+
             match Kiorg::new(cc, initial_dir, args.config_dir) {
                 Ok(app) => Ok(Box::new(app)),
                 Err(e) => {

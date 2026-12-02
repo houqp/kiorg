@@ -55,22 +55,22 @@ fn handle_shortcut_action(app: &mut Kiorg, ctx: &egui::Context, action: &Shortcu
         }
         ShortcutAction::GoToFirstEntry => {
             let tab = app.tab_manager.current_tab_mut();
-            if !tab.entries.is_empty() {
-                if let Some(&index) = tab.get_cached_filtered_entries().first() {
-                    tab.update_selection(index);
-                    app.ensure_selected_visible = true;
-                    app.selection_changed = true;
-                }
+            if !tab.entries.is_empty()
+                && let Some(&index) = tab.get_cached_filtered_entries().first()
+            {
+                tab.update_selection(index);
+                app.ensure_selected_visible = true;
+                app.selection_changed = true;
             }
         }
         ShortcutAction::GoToLastEntry => {
             let tab = app.tab_manager.current_tab_mut();
-            if !tab.entries.is_empty() {
-                if let Some(&index) = tab.get_cached_filtered_entries().last() {
-                    tab.update_selection(index);
-                    app.ensure_selected_visible = true;
-                    app.selection_changed = true;
-                }
+            if !tab.entries.is_empty()
+                && let Some(&index) = tab.get_cached_filtered_entries().last()
+            {
+                tab.update_selection(index);
+                app.ensure_selected_visible = true;
+                app.selection_changed = true;
             }
         }
         ShortcutAction::DeleteEntry => app.delete_selected_entry(),

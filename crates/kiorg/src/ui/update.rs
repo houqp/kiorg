@@ -6,7 +6,7 @@ use semver::Version;
 use std::env::consts::ARCH;
 #[cfg(not(target_os = "macos"))]
 use std::env::consts::OS;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::mpsc;
 
 use crate::ui::notification::NotificationMessage;
@@ -77,7 +77,7 @@ impl std::ops::Deref for Release {
 
 impl PartialEq for Release {
     fn eq(&self, other: &Self) -> bool {
-        self._release.version == other._release.version
+        self._release.version() == other._release.version()
     }
 }
 
@@ -161,7 +161,7 @@ pub fn show_update_confirm_popup(ctx: &Context, app: &mut Kiorg) {
         "Update Available",
         &mut show_popup,
         |ui| {
-            ui.label(format!("A new version {} is available!", release.version));
+            ui.label(format!("A new version {} is available!", release.version()));
             ui.separator();
             ui.label("Would you like to download and install the update?");
         },
@@ -325,12 +325,16 @@ fn create_base_updater() -> self_update::backends::github::UpdateBuilder {
 /// Check for the latest version without downloading
 fn check_for_latest_version() -> Result<Option<Release>, Box<dyn std::error::Error>> {
     let updater = create_base_updater().build()?;
-    let latest_release = updater.get_latest_release()?;
+    let latest_release = updater
+        .get_latest_release()?
+        .latest()
+        .cloned()
+        .ok_or("No release found")?;
     let current_version_str = cargo_crate_version!();
 
     // Parse versions for proper comparison
     let current_version = Version::parse(current_version_str)?;
-    let latest_version = Version::parse(&latest_release.version)?;
+    let latest_version = Version::parse(latest_release.version())?;
 
     // Only offer update if latest version is actually newer than current version
     if latest_version > current_version {
@@ -479,39 +483,42 @@ pub fn perform_self_update(
 
         if plist.exists() {
             (
-                to_release.assets.iter().find(|asset| {
-                    asset.name.contains(ARCH) && asset.name.ends_with("app.bundle.tar.gz")
+                to_release.assets().iter().find(|asset| {
+                    asset.name().contains(ARCH) && asset.name().ends_with("app.bundle.tar.gz")
                 }),
                 Some(contents_dir),
             )
         } else {
             (
-                to_release
-                    .assets
-                    .iter()
-                    .find(|asset| asset.name.contains(ARCH) && asset.name.ends_with("macos.zip")),
+                to_release.assets().iter().find(|asset| {
+                    asset.name().contains(ARCH) && asset.name().ends_with("macos.zip")
+                }),
                 None,
             )
         }
     };
     #[cfg(not(target_os = "macos"))]
     let asset = {
-        to_release.assets.iter().find(|asset| {
-            asset.name.contains(OS) && asset.name.contains(ARCH) && asset.name.ends_with(".zip")
+        to_release.assets().iter().find(|asset| {
+            asset.name().contains(OS)
+                && asset.name().contains(ARCH)
+                && asset.name().ends_with(".zip")
         })
     };
     let asset = asset.ok_or("No compatible release found for the current platform")?;
 
     let tmp_archive_dir = tempfile::TempDir::new()?;
-    let tmp_archive_path = tmp_archive_dir.path().join(&asset.name);
+    let tmp_archive_path = tmp_archive_dir.path().join(asset.name());
     let mut tmp_archive = std::fs::File::create(&tmp_archive_path)?;
 
-    let response = ureq::get(&asset.download_url)
-        .set("Accept", "application/octet-stream")
+    let response = ureq::get(asset.download_url())
+        .header("Accept", "application/octet-stream")
         .call()?;
 
     let total_size: i64 = response
-        .header("Content-Length")
+        .headers()
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
         .and_then(|s| s.parse::<i64>().ok())
         .ok_or("Content-Length header not found or invalid")?;
 
@@ -521,7 +528,7 @@ pub fn perform_self_update(
         total_bytes: total_size,
     });
 
-    let mut reader = response.into_reader();
+    let mut reader = response.into_body().into_reader();
     let mut downloaded_bytes: u64 = 0;
     let mut buffer = [0; 8192]; // 8KB buffer
     loop {
@@ -619,12 +626,12 @@ mod tests {
 
         // Add a directory
         zip_writer
-            .add_directory("test_dir/", zip::write::FileOptions::<()>::default())
+            .add_directory("test_dir/", zip::write::SimpleFileOptions::default())
             .unwrap();
 
         // Add a file in the root
         zip_writer
-            .start_file("test_file.txt", zip::write::FileOptions::<()>::default())
+            .start_file("test_file.txt", zip::write::SimpleFileOptions::default())
             .unwrap();
         zip_writer.write_all(b"Hello, world!").unwrap();
 
@@ -632,7 +639,7 @@ mod tests {
         zip_writer
             .start_file(
                 "test_dir/nested_file.txt",
-                zip::write::FileOptions::<()>::default(),
+                zip::write::SimpleFileOptions::default(),
             )
             .unwrap();
         zip_writer.write_all(b"Nested content").unwrap();

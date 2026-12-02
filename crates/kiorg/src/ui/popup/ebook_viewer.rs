@@ -54,7 +54,7 @@ impl EbookViewer {
         let popup_size = egui::vec2(screen_size.x * 0.9, screen_size.y * 0.9);
         let popup_content_width = popup_size.x * 0.9;
 
-        new_center_popup_window(&truncate_text("Ebook Viewer", popup_content_width))
+        new_center_popup_window(&truncate_text(ctx, "Ebook Viewer", popup_content_width))
             .max_size(popup_size)
             .min_size(popup_size)
             .open(&mut keep_open)

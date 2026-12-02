@@ -95,7 +95,7 @@ impl TabActionHistory {
         };
 
         self.active_actions.push(action);
-        self.rolled_back_actions.truncate(0);
+        self.rolled_back_actions.clear();
 
         // Maintain max history size
         let overflow = self.active_actions.len() as i64 - self.max_history_size as i64;

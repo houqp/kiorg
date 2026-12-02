@@ -271,8 +271,8 @@ fn parse_desktop_file(path: &Path) -> Option<AppInfo> {
         if line.starts_with("Name=") && name.is_none() {
             name = Some(line[5..].to_string());
         }
-        if line.starts_with("Exec=") {
-            exec = Some(line[5..].to_string());
+        if let Some(stripped) = line.strip_prefix("Exec=") {
+            exec = Some(stripped.to_string());
         }
     }
 
@@ -298,7 +298,7 @@ fn process_desktop_files(
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.extension().map_or(false, |ext| ext == "desktop") {
+        if !path.extension().is_some_and(|ext| ext == "desktop") {
             continue;
         }
 
@@ -337,12 +337,12 @@ fn process_added_associations(
             continue;
         }
 
-        if let Some(desktop_path) = find_desktop_file(&desktop_name) {
-            if let Some(mut app_info) = parse_desktop_file(&desktop_path) {
-                // Store the desktop filename for deduplication
-                app_info.name = format!("{} ({})", app_info.name, desktop_name);
-                results.push(app_info);
-            }
+        if let Some(desktop_path) = find_desktop_file(&desktop_name)
+            && let Some(mut app_info) = parse_desktop_file(&desktop_path)
+        {
+            // Store the desktop filename for deduplication
+            app_info.name = format!("{} ({})", app_info.name, desktop_name);
+            results.push(app_info);
         }
     }
 }
@@ -355,10 +355,10 @@ fn blacklist_desktop_files(dir: &Path, blacklist: &mut HashSet<String>) {
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().map_or(false, |ext| ext == "desktop") {
-            if let Some(filename) = path.file_name() {
-                blacklist.insert(filename.to_string_lossy().to_string());
-            }
+        if path.extension().is_some_and(|ext| ext == "desktop")
+            && let Some(filename) = path.file_name()
+        {
+            blacklist.insert(filename.to_string_lossy().to_string());
         }
     }
 }

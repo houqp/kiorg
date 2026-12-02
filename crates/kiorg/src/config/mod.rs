@@ -46,6 +46,11 @@ pub struct Layout {
     pub preview: Option<f32>,
 }
 
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct FontConfig {
+    pub zoom: Option<f32>,
+}
+
 #[derive(Deserialize, Serialize, Default, Debug)]
 pub struct Config {
     pub theme: Option<String>,
@@ -53,6 +58,7 @@ pub struct Config {
     pub shortcuts: Option<shortcuts::Shortcuts>,
     pub custom_themes: Option<Vec<Theme>>,
     pub layout: Option<Layout>,
+    pub font: Option<FontConfig>,
 }
 
 impl Config {
@@ -63,6 +69,7 @@ impl Config {
             shortcuts: None,
             custom_themes: None,
             layout: None,
+            font: None,
         }
     }
 }
@@ -163,6 +170,16 @@ pub fn load_config_with_override(
     {
         return Err(ConfigError::ValueError(
             "Invalid preview panel ratio".to_string(),
+            config_path,
+        ));
+    }
+
+    if let Some(font) = &user_config.font
+        && let Some(zoom) = font.zoom
+        && !(0.1..=5.0).contains(&zoom)
+    {
+        return Err(ConfigError::ValueError(
+            "Invalid font zoom, must be between 0.1 and 5.0".to_string(),
             config_path,
         ));
     }

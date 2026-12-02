@@ -94,7 +94,7 @@ impl PdfViewer {
         let popup_size = egui::vec2(screen_size.x * 0.9, screen_size.y * 0.9);
         let popup_content_width = popup_size.x * 0.9;
 
-        new_center_popup_window(&truncate_text("PDF Viewer", popup_content_width))
+        new_center_popup_window(&truncate_text(ctx, "PDF Viewer", popup_content_width))
             .max_size(popup_size)
             .min_size(popup_size)
             .open(&mut keep_open)
@@ -222,11 +222,12 @@ pub fn render_popup(ui: &mut egui::Ui, viewer_content: &mut PdfViewerContent, co
     let remaining_width = ui.available_width();
     let remaining_height = ui.available_height();
     let pdf_image = egui::Image::new(viewer_content.meta.cover.clone());
-    let page_id = egui::Id::new(&viewer_content.meta.file_id).with(current_page);
+    // One view per file, so a zoom set on one page stays put when the page changes.
+    let view_id = egui::Id::new(&viewer_content.meta.file_id);
     crate::ui::preview::image::render_interactive(
         ui,
         &pdf_image,
-        page_id,
+        view_id,
         remaining_width,
         remaining_height,
     );
