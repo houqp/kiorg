@@ -3,7 +3,7 @@
 ///  https://wiki.archlinux.org/title/XDG_MIME_Applications
 use super::AppInfo;
 use file_type::FileType;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -404,7 +404,10 @@ fn desktop_file_declares_mime(path: &Path, mimetype: &str) -> bool {
         if !in_desktop_entry {
             continue;
         }
-        if let Some(value) = line.strip_prefix("MimeType=") {
+        // Desktop entry syntax permits spaces around the `=` delimiter.
+        if let Some((key, value)) = line.split_once('=')
+            && key.trim() == "MimeType"
+        {
             return value.split(';').any(|m| m.trim() == mimetype);
         }
     }
@@ -479,11 +482,20 @@ pub fn get_default_app_for_file_linux(path: &Path) -> Option<AppInfo> {
 
     let mut removed = HashSet::new();
     let mut associated = HashSet::new();
-    let mut added_associated = HashSet::new();
+    // Added associations scoped to the applications directory they came
+    // from: a system-data addition must not validate a higher-precedence
+    // user desktop entry just because it shares the desktop id. Entries
+    // from config-scope mimeapps.list files apply to any resolved file.
+    let mut added_global = HashSet::new();
+    let mut added_in_dir: HashMap<String, HashSet<PathBuf>> = HashMap::new();
     let mut default_candidates: Vec<String> = Vec::new();
 
     for mimeapps_path in get_mimeapps_paths() {
         let (defaults, added, removals) = parse_mimeapps_file(&mimeapps_path, &mimetype);
+        // Additions from data-directory mimeapps.list files (the deprecated
+        // location) only validate desktop files inside that same data
+        // directory; config-scope files apply everywhere.
+        let source_dir = mimeapps_path.parent().filter(|dir| is_data_directory(dir));
 
         // Removals apply to same-file and lower-precedence associations.
         removed.extend(removals);
@@ -493,8 +505,19 @@ pub fn get_default_app_for_file_linux(path: &Path) -> Option<AppInfo> {
             }
         }
         for desktop_id in added {
-            if !removed.contains(&desktop_id) {
-                added_associated.insert(desktop_id);
+            if removed.contains(&desktop_id) {
+                continue;
+            }
+            match source_dir {
+                Some(dir) => {
+                    added_in_dir
+                        .entry(desktop_id)
+                        .or_default()
+                        .insert(dir.to_path_buf());
+                }
+                None => {
+                    added_global.insert(desktop_id);
+                }
             }
         }
         for desktop_id in defaults {
@@ -507,9 +530,15 @@ pub fn get_default_app_for_file_linux(path: &Path) -> Option<AppInfo> {
     for desktop_id in default_candidates {
         if let Some(desktop_path) = find_desktop_file(&desktop_id) {
             // A default candidate must still be associated with the MIME
-            // type: either through an added association or by declaring the
-            // type in its desktop file.
-            let still_associated = added_associated.contains(&desktop_id)
+            // type: through an added association (config-scope anywhere, or
+            // data-scope in the resolved file's own directory), or by
+            // declaring the type in its desktop file.
+            let still_associated = added_global.contains(&desktop_id)
+                || desktop_path.parent().is_some_and(|dir| {
+                    added_in_dir
+                        .get(&desktop_id)
+                        .is_some_and(|scopes| scopes.contains(dir))
+                })
                 || desktop_file_declares_mime(&desktop_path, &mimetype);
             if !still_associated {
                 continue;
@@ -714,7 +743,9 @@ image/jpeg=gimp.desktop;gthumb.desktop;eog.desktop;
             (
                 "declares_pdf.desktop",
                 "Declares PDF",
-                "MimeType=application/pdf;\n",
+                // Spaced delimiter on purpose: desktop entry syntax permits
+                // spaces around `=`, and the parser must tolerate it.
+                "MimeType = application/pdf\n",
             ),
             ("nodeclares.desktop", "No Declaration", ""),
         ] {
@@ -800,6 +831,18 @@ image/jpeg=gimp.desktop;gthumb.desktop;eog.desktop;
             "[Default Applications]\napplication/pdf=nodeclares.desktop;declares_pdf.desktop\n",
         )
         .unwrap();
+
+        // A system-data addition of nodeclares.desktop for PDF must not
+        // validate the user-data copy (which declares nothing): the addition
+        // only applies to desktop files inside its own data directory.
+        let sys_apps = sys_dirs.join("applications");
+        fs::create_dir_all(&sys_apps).unwrap();
+        fs::write(
+            sys_apps.join("mimeapps.list"),
+            "[Added Associations]\napplication/pdf=nodeclares.desktop\n",
+        )
+        .unwrap();
+
         let app = get_default_app_for_file_linux(&pdf).expect("pdf default should resolve");
         assert_eq!(app.name, "Declares PDF");
 
