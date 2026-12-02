@@ -193,6 +193,23 @@ pub struct Kiorg {
     pub inline_rename: Option<Rename>,
 }
 
+/// Resolves the preferred application for `path` via the XDG mime-apps spec,
+/// preferring an explicit default over the `open_that` fallback.
+///
+/// Disabled in testing builds: integration tests observe the open flow through
+/// the `open_wrap` mocks, and CI machines have a real mime database whose
+/// lookup would bypass the mocks and break the open-call assertions. The real
+/// resolution logic is covered by the `mimeapps` crate's own tests.
+#[cfg(not(any(test, feature = "testing")))]
+fn resolve_mimeapps_app(path: &std::path::Path) -> Option<mimeapps::AppInfo> {
+    mimeapps::get_apps_for_file(path).into_iter().next()
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn resolve_mimeapps_app(_path: &std::path::Path) -> Option<mimeapps::AppInfo> {
+    None
+}
+
 impl Kiorg {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
@@ -893,7 +910,7 @@ impl Kiorg {
             // shared-mime-info based detection: the fallback (xdg-open) uses
             // legacy mimetype sniffing that misclassifies some files (e.g.
             // text/markdown as text/plain) and opens the wrong application.
-            let app = mimeapps::get_apps_for_file(&path_clone).into_iter().next();
+            let app = resolve_mimeapps_app(&path_clone);
             if let Some(app) = app {
                 // Strip desktop exec field codes (%f, %F, %u, %U, ...) and
                 // launch the command with the file path appended
