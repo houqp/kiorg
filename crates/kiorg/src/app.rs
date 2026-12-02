@@ -14,7 +14,7 @@ use crate::config::{self, LEFT_PANEL_RATIO, PREVIEW_PANEL_RATIO, colors::AppColo
 use crate::input;
 use crate::models::preview_content::PreviewContent;
 use crate::models::tab::{TabManager, TabManagerState};
-use crate::open_wrap::{open_that, open_with};
+use crate::open_wrap::{open_that, open_with, parse_desktop_exec};
 use crate::ui::egui_notify::Toasts;
 use crate::ui::popup::delete::DeleteConfirmResult;
 use crate::ui::popup::{
@@ -196,16 +196,23 @@ pub struct Kiorg {
 /// Resolves the preferred application for `path` via the XDG mime-apps spec,
 /// preferring an explicit default over the `open_that` fallback.
 ///
-/// Disabled in testing builds: integration tests observe the open flow through
-/// the `open_wrap` mocks, and CI machines have a real mime database whose
-/// lookup would bypass the mocks and break the open-call assertions. The real
-/// resolution logic is covered by the `mimeapps` crate's own tests.
-#[cfg(not(any(test, feature = "testing")))]
+/// Linux only: the XDG lookup targets the Linux default-app misclassification
+/// that xdg-open suffers from. On other platforms (and in testing builds) the
+/// lookup is skipped, so `open_file` keeps its previous behavior there —
+/// resolved macOS results are `.app` bundle directories, which are not
+/// directly executable.
+///
+/// Disabled in testing builds specifically: integration tests observe the open
+/// flow through the `open_wrap` mocks, and CI machines have a real mime
+/// database whose lookup would bypass the mocks and break the open-call
+/// assertions. The real resolution logic is covered by the `mimeapps` crate's
+/// own tests.
+#[cfg(all(target_os = "linux", not(any(test, feature = "testing"))))]
 fn resolve_mimeapps_app(path: &std::path::Path) -> Option<mimeapps::AppInfo> {
     mimeapps::get_apps_for_file(path).into_iter().next()
 }
 
-#[cfg(any(test, feature = "testing"))]
+#[cfg(not(all(target_os = "linux", not(any(test, feature = "testing")))))]
 fn resolve_mimeapps_app(_path: &std::path::Path) -> Option<mimeapps::AppInfo> {
     None
 }
@@ -912,20 +919,17 @@ impl Kiorg {
             // text/markdown as text/plain) and opens the wrong application.
             let app = resolve_mimeapps_app(&path_clone);
             if let Some(app) = app {
-                // Strip desktop exec field codes (%f, %F, %u, %U, ...) and
-                // launch the command with the file path appended
-                let mut words = app
-                    .path
-                    .split_whitespace()
-                    .filter(|word| !word.starts_with('%'));
-                let Some(program) = words.next() else {
+                // Tokenize the desktop entry Exec value with quote awareness
+                // (field codes such as %f are dropped; the file path is
+                // appended below).
+                let Some((program, args)) = parse_desktop_exec(&app.path) else {
                     return Err(format!(
                         "No executable found in desktop entry: {}",
                         app.path
                     ));
                 };
                 let mut child = std::process::Command::new(program)
-                    .args(words)
+                    .args(args)
                     .arg(&path_clone)
                     .spawn()
                     .map_err(|e| format!("Failed to open file with '{}': {e}", app.name))?;
