@@ -4,21 +4,51 @@ use std::path::Path;
 #[cfg(not(any(test, feature = "testing")))]
 pub use open::{that as open_that, with as open_with};
 
+/// Decodes the desktop entry string escape sequences (`\\\\` → `\`, `\\s` →
+/// space, `\\n`, `\\t`, `\\r`) that the spec applies to the Exec value before
+/// its quoting rules are interpreted. Unrecognized escapes keep both
+/// characters.
+fn decode_desktop_escapes(exec: &str) -> String {
+    let mut out = String::with_capacity(exec.len());
+    let mut chars = exec.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 /// Parses a desktop entry `Exec` value into a launchable `(program, args)`
-/// pair per the desktop entry spec: tokens are split with quote awareness;
-/// single-file field codes (`%f`, `%F`, `%u`, `%U`) expand to `file` at their
-/// original position; field codes that need launch context (`%i` icon, `%c`
-/// name, `%k` desktop-file path) and deprecated ones are dropped; `%%`
-/// collapses to `%`; unknown `%`-prefixed tokens are kept literally. When the
-/// value has no file field code at all, `file` is appended so the handler
-/// still receives it. The file path is kept as an [`OsString`] verbatim —
-/// Linux filenames may contain non-UTF-8 bytes. Returns `None` when nothing
-/// launchable remains (unbalanced quotes or no tokens at all).
+/// pair per the desktop entry spec: the string escape sequences are decoded
+/// first, then tokens are split with quote awareness; single-file field codes
+/// (`%f`, `%F`, `%u`, `%U`) expand to `file`, with `%f`/`%u` also inside
+/// longer arguments (`--file=%f`); field codes that need launch context (`%i`
+/// icon, `%c` name, `%k` desktop-file path) and deprecated ones are dropped;
+/// `%%` collapses to `%` (so `%%f` stays literal); unknown `%`-prefixed
+/// tokens are kept literally. When the value has no file field code at all,
+/// `file` is appended so the handler still receives it. The file path is kept
+/// as an [`OsString`] verbatim — Linux filenames may contain non-UTF-8 bytes.
+/// Returns `None` when nothing launchable remains (unbalanced quotes or no
+/// tokens at all).
 pub fn parse_desktop_exec(exec: &str, file: &Path) -> Option<(OsString, Vec<OsString>)> {
     const FILE_FIELD_CODES: [&str; 4] = ["%f", "%F", "%u", "%U"];
     const DROPPED_FIELD_CODES: [&str; 9] = ["%d", "%D", "%n", "%N", "%i", "%c", "%k", "%v", "%m"];
 
-    let tokens = shlex::split(exec)?;
+    let tokens = shlex::split(&decode_desktop_escapes(exec))?;
     if tokens.is_empty() {
         return None;
     }
@@ -28,12 +58,37 @@ pub fn parse_desktop_exec(exec: &str, file: &Path) -> Option<(OsString, Vec<OsSt
     let mut expanded_file = false;
     for token in tokens {
         if FILE_FIELD_CODES.contains(&token.as_str()) {
+            // Standalone single-file code: the whole argument is the file.
             fields.push(file_os.clone());
             expanded_file = true;
         } else if DROPPED_FIELD_CODES.contains(&token.as_str()) {
             // Needs launch context or deprecated: drop it.
+        } else if token.contains('%') {
+            // Scan for embedded single-file codes (`--file=%f`), honoring %%
+            // escapes; other %-sequences stay literal.
+            let mut out = OsString::new();
+            let mut chars = token.chars();
+            while let Some(c) = chars.next() {
+                if c != '%' {
+                    out.push(c.to_string());
+                    continue;
+                }
+                match chars.next() {
+                    Some('%') => out.push("%"),
+                    Some('f') | Some('u') => {
+                        out.push(file_os.clone());
+                        expanded_file = true;
+                    }
+                    Some(later) => {
+                        out.push("%");
+                        out.push(later.to_string());
+                    }
+                    None => out.push("%"),
+                }
+            }
+            fields.push(out);
         } else {
-            fields.push(token.replace("%%", "%").into());
+            fields.push(token.into());
         }
     }
     if !expanded_file {
@@ -239,6 +294,40 @@ mod tests {
         assert_eq!(
             parse_desktop_exec("make-thumb", f()),
             Some((os("make-thumb"), vec![os("/tmp/report.md")]))
+        );
+    }
+
+    #[test]
+    fn test_parse_desktop_exec_expands_embedded_file_codes() {
+        // Regression: `--file=%f` embeds the code inside a longer argument;
+        // the option must receive the filename, not a literal token plus an
+        // appended file.
+        assert_eq!(
+            parse_desktop_exec("viewer --file=%f", f()),
+            Some((os("viewer"), vec![os("--file=/tmp/report.md")]))
+        );
+        // %f after a %% escape stays literal (no expansion, no removal).
+        assert_eq!(
+            parse_desktop_exec("app --glob=%%f", f()),
+            Some((os("app"), vec![os("--glob=%f"), os("/tmp/report.md")]))
+        );
+    }
+
+    #[test]
+    fn test_parse_desktop_exec_decodes_desktop_escapes_first() {
+        // Regression: the raw desktop value's string escapes decode before
+        // tokenization, so `\\$1` reaches the shell as `$1`.
+        assert_eq!(
+            parse_desktop_exec("sh -c \"exec viewer \\\\$1\" sh %f", f()),
+            Some((
+                os("sh"),
+                vec![
+                    os("-c"),
+                    os("exec viewer $1"),
+                    os("sh"),
+                    os("/tmp/report.md")
+                ]
+            ))
         );
     }
 

@@ -385,6 +385,32 @@ fn is_data_directory(dir: &Path) -> bool {
     dir.starts_with(&data_home) || data_dirs.iter().any(|d| dir.starts_with(d))
 }
 
+/// Checks whether the desktop entry at `path` declares `mimetype` in its
+/// `[Desktop Entry]` `MimeType` key.
+fn desktop_file_declares_mime(path: &Path, mimetype: &str) -> bool {
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    let mut in_desktop_entry = false;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("MimeType=") {
+            return value.split(';').any(|m| m.trim() == mimetype);
+        }
+    }
+    false
+}
+
 /// Get applications for a file by looking up its MIME type on Linux
 ///
 /// This function implements the XDG MIME apps specification for finding applications
@@ -439,9 +465,12 @@ pub fn get_apps_for_file_linux(path: &Path) -> Vec<AppInfo> {
 /// Effective association is computed by merging `[Default Applications]` and
 /// `[Added Associations]` across all candidates while applying removals:
 /// removals from a higher-precedence file (or the same file) suppress both
-/// same-file and lower-precedence associations. Added associations and
-/// MIME-discovered handlers are never chosen as the default — callers may
-/// fall back to [`get_apps_for_file_linux`] when this returns `None`.
+/// same-file and lower-precedence associations. A default candidate must also
+/// remain associated — either through an `[Added Associations]` entry or by
+/// declaring the MIME type in its desktop file — before it is accepted; added
+/// associations and MIME-discovered handlers are never chosen as the default
+/// themselves. Callers may fall back to [`get_apps_for_file_linux`] when this
+/// returns `None`.
 pub fn get_default_app_for_file_linux(path: &Path) -> Option<AppInfo> {
     let mimetype = FileType::try_from_file(path)
         .ok()
@@ -450,6 +479,7 @@ pub fn get_default_app_for_file_linux(path: &Path) -> Option<AppInfo> {
 
     let mut removed = HashSet::new();
     let mut associated = HashSet::new();
+    let mut added_associated = HashSet::new();
     let mut default_candidates: Vec<String> = Vec::new();
 
     for mimeapps_path in get_mimeapps_paths() {
@@ -462,6 +492,11 @@ pub fn get_default_app_for_file_linux(path: &Path) -> Option<AppInfo> {
                 associated.insert(desktop_id.clone());
             }
         }
+        for desktop_id in added {
+            if !removed.contains(&desktop_id) {
+                added_associated.insert(desktop_id);
+            }
+        }
         for desktop_id in defaults {
             if associated.contains(&desktop_id) && !default_candidates.contains(&desktop_id) {
                 default_candidates.push(desktop_id);
@@ -470,10 +505,18 @@ pub fn get_default_app_for_file_linux(path: &Path) -> Option<AppInfo> {
     }
 
     for desktop_id in default_candidates {
-        if let Some(desktop_path) = find_desktop_file(&desktop_id)
-            && let Some(app_info) = parse_desktop_file(&desktop_path)
-        {
-            return Some(app_info);
+        if let Some(desktop_path) = find_desktop_file(&desktop_id) {
+            // A default candidate must still be associated with the MIME
+            // type: either through an added association or by declaring the
+            // type in its desktop file.
+            let still_associated = added_associated.contains(&desktop_id)
+                || desktop_file_declares_mime(&desktop_path, &mimetype);
+            if !still_associated {
+                continue;
+            }
+            if let Some(app_info) = parse_desktop_file(&desktop_path) {
+                return Some(app_info);
+            }
         }
     }
 
@@ -653,12 +696,27 @@ image/jpeg=gimp.desktop;gthumb.desktop;eog.desktop;
         fs::create_dir_all(&config_home).unwrap();
         fs::create_dir_all(data_home.join("applications")).unwrap();
 
-        // Desktop entries
+        // Desktop entries. evince/okular/declares_pdf declare their MIME
+        // types; the foo entries declare none.
         for (id_str, name, extra) in [
-            ("evince_default.desktop", "Evince Default", ""),
-            ("okular_added.desktop", "Okular Added", ""),
+            (
+                "evince_default.desktop",
+                "Evince Default",
+                "MimeType=application/pdf;\n",
+            ),
+            (
+                "okular_added.desktop",
+                "Okular Added",
+                "MimeType=text/html;image/png;\n",
+            ),
             ("foo_removed.desktop", "Foo Removed", ""),
             ("foo_hidden.desktop", "Foo Hidden", "Hidden=true\n"),
+            (
+                "declares_pdf.desktop",
+                "Declares PDF",
+                "MimeType=application/pdf;\n",
+            ),
+            ("nodeclares.desktop", "No Declaration", ""),
         ] {
             fs::write(
                 data_home.join("applications").join(id_str),
@@ -733,6 +791,17 @@ image/jpeg=gimp.desktop;gthumb.desktop;eog.desktop;
         let bin = temp.join("probe.kiorgxyz");
         fs::write(&bin, [0xff, 0x00, 0x01, 0x02]).unwrap();
         assert!(get_default_app_for_file_linux(&bin).is_none());
+
+        // Effective-association check: a default candidate that neither
+        // declares the MIME type nor appears in [Added Associations] is
+        // skipped in favor of the next candidate.
+        fs::write(
+            config_home.join("example-mimeapps.list"),
+            "[Default Applications]\napplication/pdf=nodeclares.desktop;declares_pdf.desktop\n",
+        )
+        .unwrap();
+        let app = get_default_app_for_file_linux(&pdf).expect("pdf default should resolve");
+        assert_eq!(app.name, "Declares PDF");
 
         // Clean up
         let _ = fs::remove_dir_all(temp);
