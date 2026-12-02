@@ -193,8 +193,9 @@ pub struct Kiorg {
     pub inline_rename: Option<Rename>,
 }
 
-/// Resolves the preferred application for `path` via the XDG mime-apps spec,
-/// preferring an explicit default over the `open_that` fallback.
+/// Resolves the application that should handle `path`: the user-configured
+/// default via the XDG mime-apps spec when one resolves, falling back to the
+/// first associated application.
 ///
 /// Linux only: the XDG lookup targets the Linux default-app misclassification
 /// that xdg-open suffers from. On other platforms (and in testing builds) the
@@ -209,7 +210,8 @@ pub struct Kiorg {
 /// own tests.
 #[cfg(all(target_os = "linux", not(any(test, feature = "testing"))))]
 fn resolve_mimeapps_app(path: &std::path::Path) -> Option<mimeapps::AppInfo> {
-    mimeapps::get_apps_for_file(path).into_iter().next()
+    mimeapps::get_default_app_for_file(path)
+        .or_else(|| mimeapps::get_apps_for_file(path).into_iter().next())
 }
 
 #[cfg(not(all(target_os = "linux", not(any(test, feature = "testing")))))]
@@ -919,10 +921,10 @@ impl Kiorg {
             // text/markdown as text/plain) and opens the wrong application.
             let app = resolve_mimeapps_app(&path_clone);
             if let Some(app) = app {
-                // Tokenize the desktop entry Exec value with quote awareness
-                // (field codes such as %f are dropped; the file path is
-                // appended below).
-                let Some((program, args)) = parse_desktop_exec(&app.path) else {
+                // Tokenize the desktop entry Exec value with quote awareness;
+                // file field codes (%f, %F, %u, %U) expand to the opened file
+                // at their original position.
+                let Some((program, args)) = parse_desktop_exec(&app.path, &path_clone) else {
                     return Err(format!(
                         "No executable found in desktop entry: {}",
                         app.path
@@ -930,13 +932,17 @@ impl Kiorg {
                 };
                 let mut child = std::process::Command::new(program)
                     .args(args)
-                    .arg(&path_clone)
                     .spawn()
                     .map_err(|e| format!("Failed to open file with '{}': {e}", app.name))?;
-                // Reap the child when it exits so it doesn't linger as a zombie
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
+                // Reap the child when it exits so it doesn't linger as a
+                // zombie. If the OS refuses to create the thread, skip
+                // reaping instead of panicking; the child is then reaped when
+                // kiorg exits.
+                let _ = std::thread::Builder::new()
+                    .name("kiorg-open-reaper".to_string())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
                 return Ok(());
             }
             open_that(&path_clone).map_err(|e| format!("Failed to open file: {e}"))

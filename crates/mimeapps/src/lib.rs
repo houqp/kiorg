@@ -26,6 +26,15 @@ mod linux_impl;
 #[cfg(target_os = "linux")]
 pub use linux_impl::get_apps_for_file_linux as get_apps_for_file;
 
+/// Returns the user-configured default application for `path`.
+///
+/// On Linux, it resolves `[Default Applications]` per the XDG MIME apps
+/// specification and never falls back to added associations. On macOS, it
+/// returns the system-default handler (NSWorkspace ranks handlers by system
+/// preference). On Windows, it is currently a placeholder and returns `None`.
+#[cfg(target_os = "linux")]
+pub use linux_impl::get_default_app_for_file_linux as get_default_app_for_file;
+
 #[cfg(target_os = "macos")]
 mod macos_impl;
 
@@ -37,6 +46,9 @@ mod macos_impl;
 #[cfg(target_os = "macos")]
 pub use macos_impl::get_apps_for_file_macos as get_apps_for_file;
 
+#[cfg(target_os = "macos")]
+pub use macos_impl::get_default_app_for_file_macos as get_default_app_for_file;
+
 #[cfg(target_os = "windows")]
 mod windows_impl;
 
@@ -47,3 +59,6 @@ mod windows_impl;
 /// On Windows, it is currently a placeholder and returns an empty list.
 #[cfg(target_os = "windows")]
 pub use windows_impl::get_apps_for_file_windows as get_apps_for_file;
+
+#[cfg(target_os = "windows")]
+pub use windows_impl::get_default_app_for_file_windows as get_default_app_for_file;

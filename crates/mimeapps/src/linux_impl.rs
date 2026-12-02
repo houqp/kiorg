@@ -7,12 +7,17 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Parse a mimeapps.list file and return Added/Default/Removed associations
-fn parse_mimeapps_file(path: &Path, mimetype: &str) -> (Vec<String>, Vec<String>) {
+/// Parse a mimeapps.list file and return Default/Added/Removed associations
+/// for `mimetype`, keyed by section. Defaults are kept separate from added
+/// associations: per the XDG mime-apps spec only `[Default Applications]`
+/// decides the default handler, while added associations and MIME-discovered
+/// handlers are merely candidates.
+fn parse_mimeapps_file(path: &Path, mimetype: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
     let Ok(content) = fs::read_to_string(path) else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     };
 
+    let mut defaults = Vec::new();
     let mut added = Vec::new();
     let mut removed = Vec::new();
     let mut current_section = None;
@@ -55,13 +60,14 @@ fn parse_mimeapps_file(path: &Path, mimetype: &str) -> (Vec<String>, Vec<String>
             .collect();
 
         match section {
-            "default" | "added" => added.extend(apps),
+            "default" => defaults.extend(apps),
+            "added" => added.extend(apps),
             "removed" => removed.extend(apps),
             _ => {}
         }
     }
 
-    (added, removed)
+    (defaults, added, removed)
 }
 
 /// Get XDG directories from environment or use defaults
@@ -397,9 +403,11 @@ pub fn get_apps_for_file_linux(path: &Path) -> Vec<AppInfo> {
         }
 
         // Parse the mimeapps.list file
-        let (added, removed) = parse_mimeapps_file(&mimeapps_path, &mimetype);
+        let (defaults, mut added, removed) = parse_mimeapps_file(&mimeapps_path, &mimetype);
 
-        // Process added/default associations by finding their desktop files
+        // Process added/default associations by finding their desktop files.
+        // Candidates only: defaults first, then added associations.
+        added.extend(defaults);
         process_added_associations(added, &blacklist, &mut results);
 
         // Add "Removed Associations" to blacklist
@@ -413,6 +421,43 @@ pub fn get_apps_for_file_linux(path: &Path) -> Vec<AppInfo> {
     }
 
     results
+}
+
+/// Resolve the user-configured default application for `path` per the XDG
+/// mime-apps spec: walk mimeapps.list candidates in precedence order and
+/// return the first entry from `[Default Applications]` whose desktop file
+/// exists. Removals from higher-precedence files suppress defaults from
+/// lower-precedence ones. Unlike [`get_apps_for_file_linux`], added
+/// associations and MIME-discovered handlers are never considered — callers
+/// may fall back to [`get_apps_for_file_linux`] when this returns `None`.
+pub fn get_default_app_for_file_linux(path: &Path) -> Option<AppInfo> {
+    let mimetype = FileType::try_from_file(path)
+        .ok()
+        .and_then(|ft| ft.media_types().first().map(|s| s.to_string()))
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+
+    let mut removed_all = HashSet::new();
+
+    for mimeapps_path in get_mimeapps_paths() {
+        let (defaults, _added, removed) = parse_mimeapps_file(&mimeapps_path, &mimetype);
+
+        for desktop_id in defaults {
+            if removed_all.contains(&desktop_id) {
+                continue;
+            }
+            if let Some(desktop_path) = find_desktop_file(&desktop_id)
+                && let Some(app_info) = parse_desktop_file(&desktop_path)
+            {
+                return Some(app_info);
+            }
+        }
+
+        // Removals from higher-precedence files suppress defaults from
+        // lower-precedence ones.
+        removed_all.extend(removed);
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -485,34 +530,32 @@ application/x-extension-xht=firefox.desktop;
         }
 
         // Test parsing application/pdf - should appear in both Default and Added
-        let (added, removed) = parse_mimeapps_file(&temp_file, "application/pdf");
-        assert_eq!(added.len(), 2); // Once from Default, once from Added
-        assert_eq!(added[0], "evince.desktop");
-        assert_eq!(added[1], "evince.desktop");
+        let (defaults, added, removed) = parse_mimeapps_file(&temp_file, "application/pdf");
+        assert_eq!(defaults, vec!["evince.desktop"]);
+        assert_eq!(added, vec!["evince.desktop"]);
         assert!(removed.is_empty());
 
         // Test parsing text/html - appears in both sections
-        let (added, removed) = parse_mimeapps_file(&temp_file, "text/html");
-        assert_eq!(added.len(), 2);
-        assert_eq!(added[0], "firefox.desktop");
-        assert_eq!(added[1], "firefox.desktop");
+        let (defaults, added, removed) = parse_mimeapps_file(&temp_file, "text/html");
+        assert_eq!(defaults, vec!["firefox.desktop"]);
+        assert_eq!(added, vec!["firefox.desktop"]);
         assert!(removed.is_empty());
 
         // Test parsing text/plain - only in Default Applications
-        let (added, removed) = parse_mimeapps_file(&temp_file, "text/plain");
-        assert_eq!(added.len(), 1);
-        assert_eq!(added[0], "sublime_text.desktop");
+        let (defaults, added, removed) = parse_mimeapps_file(&temp_file, "text/plain");
+        assert_eq!(defaults, vec!["sublime_text.desktop"]);
+        assert!(added.is_empty());
         assert!(removed.is_empty());
 
-        // Test parsing x-scheme-handler/https - only in Added Associations
-        let (added, removed) = parse_mimeapps_file(&temp_file, "x-scheme-handler/https");
-        assert_eq!(added.len(), 2); // Once from Default, once from Added
-        assert_eq!(added[0], "firefox.desktop");
-        assert_eq!(added[1], "firefox.desktop");
+        // Test parsing x-scheme-handler/https - appears in both sections
+        let (defaults, added, removed) = parse_mimeapps_file(&temp_file, "x-scheme-handler/https");
+        assert_eq!(defaults, vec!["firefox.desktop"]);
+        assert_eq!(added, vec!["firefox.desktop"]);
         assert!(removed.is_empty());
 
         // Test parsing non-existent mimetype
-        let (added, removed) = parse_mimeapps_file(&temp_file, "application/nonexistent");
+        let (defaults, added, removed) = parse_mimeapps_file(&temp_file, "application/nonexistent");
+        assert!(defaults.is_empty());
         assert!(added.is_empty());
         assert!(removed.is_empty());
 
@@ -539,12 +582,10 @@ application/pdf=xpdf.desktop;
             file.write_all(mimeapps_content.as_bytes()).unwrap();
         }
 
-        let (added, removed) = parse_mimeapps_file(&temp_file, "application/pdf");
-        assert_eq!(added.len(), 2);
-        assert_eq!(added[0], "evince.desktop");
-        assert_eq!(added[1], "okular.desktop");
-        assert_eq!(removed.len(), 1);
-        assert_eq!(removed[0], "xpdf.desktop");
+        let (defaults, added, removed) = parse_mimeapps_file(&temp_file, "application/pdf");
+        assert_eq!(defaults, vec!["evince.desktop"]);
+        assert_eq!(added, vec!["okular.desktop"]);
+        assert_eq!(removed, vec!["xpdf.desktop"]);
 
         // Clean up
         let _ = fs::remove_file(temp_file);
@@ -563,7 +604,8 @@ image/jpeg=gimp.desktop;gthumb.desktop;eog.desktop;
             file.write_all(mimeapps_content.as_bytes()).unwrap();
         }
 
-        let (added, removed) = parse_mimeapps_file(&temp_file, "image/jpeg");
+        let (defaults, added, removed) = parse_mimeapps_file(&temp_file, "image/jpeg");
+        assert!(defaults.is_empty());
         assert_eq!(added.len(), 3);
         assert_eq!(added[0], "gimp.desktop");
         assert_eq!(added[1], "gthumb.desktop");
@@ -572,5 +614,90 @@ image/jpeg=gimp.desktop;gthumb.desktop;eog.desktop;
 
         // Clean up
         let _ = fs::remove_file(temp_file);
+    }
+
+    /// End-to-end test for [`get_default_app_for_file_linux`] precedence:
+    /// desktop-specific mimeapps.list wins over the generic one, removed
+    /// defaults from higher-precedence files suppress lower-precedence ones,
+    /// and added associations are never chosen as the default.
+    ///
+    /// Mutates XDG env vars, so it relies on nextest's one-process-per-test
+    /// isolation (CI and local runs both use nextest).
+    #[test]
+    fn test_get_default_app_for_file_precedence() {
+        use std::process::id;
+
+        let temp = std::env::temp_dir().join(format!("kiorg_default_test_{}", id()));
+        let config_home = temp.join("config");
+        let data_home = temp.join("data");
+        fs::create_dir_all(&config_home).unwrap();
+        fs::create_dir_all(data_home.join("applications")).unwrap();
+
+        // Desktop entries
+        for (id_str, name) in [
+            ("evince_default.desktop", "Evince Default"),
+            ("okular_added.desktop", "Okular Added"),
+            ("foo_removed.desktop", "Foo Removed"),
+        ] {
+            fs::write(
+                data_home.join("applications").join(id_str),
+                format!("[Desktop Entry]\nName={name}\nExec={id_str} %f\n"),
+            )
+            .unwrap();
+        }
+
+        // Desktop-specific file (XDG_CURRENT_DESKTOP=example): pdf default.
+        fs::write(
+            config_home.join("example-mimeapps.list"),
+            "[Default Applications]\napplication/pdf=evince_default.desktop\n",
+        )
+        .unwrap();
+
+        // Generic file: html default removed by the higher-precedence file
+        // above... (removed lives here per scenario below), plus an
+        // added-only type that must never become a default.
+        fs::write(
+            config_home.join("mimeapps.list"),
+            "[Default Applications]\napplication/pdf=foo_removed.desktop\ntext/html=foo_removed.desktop;okular_added.desktop\n\n[Added Associations]\napplication/octet-stream=okular_added.desktop\n",
+        )
+        .unwrap();
+
+        // SAFETY: nextest runs every test in its own process, so mutating the
+        // process environment here cannot race with other tests (CI and local
+        // runs both use nextest).
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &config_home);
+            std::env::set_var("XDG_DATA_HOME", &data_home);
+            std::env::set_var("XDG_CURRENT_DESKTOP", "example");
+        }
+
+        // A sniffable pdf file
+        let pdf = temp.join("probe.pdf");
+        fs::write(&pdf, b"%PDF-1.4 minimal").unwrap();
+
+        // Desktop-specific default wins even though the generic file lists
+        // another default.
+        let app = get_default_app_for_file_linux(&pdf).expect("pdf default should resolve");
+        assert_eq!(app.name, "Evince Default");
+
+        // Removed-skip: html's first default candidate is removed by the
+        // desktop-specific file, so the next candidate resolves.
+        fs::write(
+            config_home.join("example-mimeapps.list"),
+            "[Default Applications]\napplication/pdf=evince_default.desktop\n\n[Removed Associations]\ntext/html=foo_removed.desktop\n",
+        )
+        .unwrap();
+        let html = temp.join("probe.html");
+        fs::write(&html, b"<html></html>").unwrap();
+        let app = get_default_app_for_file_linux(&html).expect("html default should resolve");
+        assert_eq!(app.name, "Okular Added");
+
+        // Added-only type never becomes a default.
+        let bin = temp.join("probe.kiorgxyz");
+        fs::write(&bin, [0xff, 0x00, 0x01, 0x02]).unwrap();
+        assert!(get_default_app_for_file_linux(&bin).is_none());
+
+        // Clean up
+        let _ = fs::remove_dir_all(temp);
     }
 }
