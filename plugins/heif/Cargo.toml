@@ -11,6 +11,6 @@ path = "src/main.rs"
 
 [dependencies]
 kiorg_plugin = { path = "../../crates/kiorg_plugin" }
-heifer = { version = "0.10", default-features = false, features = ["avif"] }
+heifer = { version = "0.11", default-features = false, features = ["avif"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 exif = { package = "kamadak-exif", version = "0.6.2" }
