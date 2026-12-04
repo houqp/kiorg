@@ -42,6 +42,7 @@ fn init_tracing() {
 fn main() -> Result<(), eframe::Error> {
     init_tracing();
     image_extras::register();
+    heifer::image_crate::register_image_decoder_hooks();
     kiorg::ui::terminal::init();
 
     let mut cmd = Args::command();
