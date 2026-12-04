@@ -93,6 +93,8 @@ macro_rules! image_extensions {
             | "gif"
             | "bmp"
             | "webp"
+            | "heic"
+            | "heif"
             | "svg"
             | "ora"
             | "otb"
