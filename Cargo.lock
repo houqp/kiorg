@@ -2756,39 +2756,51 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "heifer"
-version = "0.11.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2541babc405f7e2b09f58ba9a4f3a9c436c4e8fe62ef0403bbeeb619085ab3f"
+checksum = "2985454dfa5e4325e6754d92c5e979c36e9b378e26b910b691fef941a594a882"
 dependencies = [
  "heifer-av1-dec",
  "heifer-hevc-dec",
+ "heifer-hevc-enc",
  "heifer-isobmff",
+ "image",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "heifer-av1-dec"
-version = "0.11.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b605a6d3a8d1fd104d567818dc7ada89ea74a20c59f460d2395508036883052"
+checksum = "bf4fb3d11355d19f18533b32120986ecce00040c816f062bf38e704e3684d7d2"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "heifer-hevc-dec"
-version = "0.11.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22b82e6ae19f53aa40e5066e26547402e6f3c06c14a352608eca054bc6148262"
+checksum = "4bee25c9e75ca7e8673b1fc411e3b986366e97d2ec8e9897f7f4d9160d7aea78"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "heifer-isobmff"
-version = "0.11.0"
+name = "heifer-hevc-enc"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "118e9d3075dac1147d0c48b5919175f92510af995df35105ba2d1b50588a4255"
+checksum = "24d26809f6fbe6ddcf9794f6d5a32b3fa07fd0cb3a2a9b671e181a6c0d61ebee"
+dependencies = [
+ "heifer-hevc-dec",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "heifer-isobmff"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10521563371d8021fb2ccce965caffd0ed16a5da6daf94b2b5fa590502639196"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -3411,6 +3423,7 @@ dependencies = [
  "flate2",
  "font-kit",
  "glam 0.31.1",
+ "heifer",
  "humansize",
  "image",
  "image-extras",
@@ -3469,16 +3482,6 @@ dependencies = [
 name = "kiorg_plugin_demo"
 version = "0.1.0"
 dependencies = [
- "kiorg_plugin",
-]
-
-[[package]]
-name = "kiorg_plugin_heif"
-version = "0.1.0"
-dependencies = [
- "heifer",
- "image",
- "kamadak-exif",
  "kiorg_plugin",
 ]
 
