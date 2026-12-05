@@ -110,6 +110,22 @@ fn image_path_to_uri(path: &Path) -> String {
     format!("file://{}", path.display())
 }
 
+/// Decode to sRGB: most HEIC photos are Display P3, which the `image` decoder leaves unconverted
+fn decode_heif(path: &Path) -> Result<image::DynamicImage, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("failed to open image: {e}"))?;
+    let options = heifer::Options::new().with_fallback_to_coded_color(true);
+    let decoded = heifer::decode_reader_srgb_rgba8(std::io::BufReader::new(file), &options)
+        .map_err(|e| format!("Failed to decode image: {e}"))?;
+
+    let (width, height) = (decoded.width, decoded.height);
+    if decoded.has_alpha {
+        image::RgbaImage::from_raw(width, height, decoded.data).map(Into::into)
+    } else {
+        image::RgbImage::from_raw(width, height, decoded.into_rgb8()).map(Into::into)
+    }
+    .ok_or_else(|| "Failed to decode image: unexpected size".to_string())
+}
+
 /// Read image file, extract metadata, and create `PreviewContent`
 pub fn read_image_with_metadata(
     entry: DirEntryMeta,
@@ -233,9 +249,10 @@ pub fn read_image_with_metadata(
     }
     .unwrap_or(false);
 
-    let mut img = match image::DynamicImage::from_decoder(decoder) {
-        Ok(img) => img,
-        Err(e) => return Err(format!("Failed to decode image: {e}")),
+    let mut img = match super::path_to_ext_info(&entry.path).as_str() {
+        "heic" | "heif" => decode_heif(&entry.path)?,
+        _ => image::DynamicImage::from_decoder(decoder)
+            .map_err(|e| format!("Failed to decode image: {e}"))?,
     };
 
     img.apply_orientation(orientation);
@@ -451,4 +468,29 @@ pub fn render_interactive(
             ui.ctx().data_mut(|d| d.insert_temp(id.with("zoom"), zoom));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_heif_converts_display_p3_to_srgb() {
+        let pixels = image::RgbImage::from_pixel(64, 64, image::Rgb([200, 100, 100]));
+        let mut heic = Vec::new();
+        image::DynamicImage::from(pixels)
+            .write_with_encoder(heifer::image_crate::HeifEncoder::new(&mut heic))
+            .unwrap();
+        // Relabel the colour primaries (the u16 after `nclx`) as Display P3 (12)
+        let nclx = heic.windows(4).position(|w| w == b"nclx").unwrap();
+        heic[nclx + 4..nclx + 6].copy_from_slice(&12u16.to_be_bytes());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p3.heic");
+        std::fs::write(&path, heic).unwrap();
+
+        // The same colour needs more red and less green in the smaller sRGB gamut
+        let [r, g, _] = decode_heif(&path).unwrap().to_rgb8()[(32, 32)].0;
+        assert!(r > 205 && g < 97, "not converted: r={r} g={g}");
+    }
 }

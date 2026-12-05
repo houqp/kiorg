@@ -90,6 +90,7 @@ bzip2 = "0.6"
 image = { version = "0" }
 image-extras = { git = "https://github.com/image-rs/image-extras.git", rev = "5bd13ba53dc17e0e24af991cca849161427f863a" }
 kamadak-exif = "0"
+heifer = { version = "0.13", default-features = false, features = ["heic", "avif", "image"] }
 
 # video handling
 ffmpeg-sidecar = { workspace = true }
@@ -138,6 +139,7 @@ path = "benches/top_banner_bench.rs"
 [dev-dependencies]
 criterion = "0.8"
 egui_kittest = { version = "0.34", features = ["eframe"] }
+heifer = { version = "0.13", default-features = false, features = ["encoder"] }
 kiorg = { path = ".", features = ["testing"] }
 truck-modeling = "0.6"
 windows-sys = { version = "0.61.2", features = [
