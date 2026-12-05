@@ -27,6 +27,8 @@ path = "src/main.rs"
 kiorg_plugin = { path = "../kiorg_plugin" }
 mimeapps = { path = "../mimeapps" }
 
+shlex = "2"
+
 eframe = { version = "0.34", features = ["wgpu"] }
 egui = { version = "0.34", features = ["rayon", "color-hex"] }
 font-kit = "0"

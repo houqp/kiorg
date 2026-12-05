@@ -3424,6 +3424,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "shlex",
  "snafu",
  "syntect",
  "tar",
