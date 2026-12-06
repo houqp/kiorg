@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use crate::app::Clipboard;
 use crate::app::Kiorg;
+use crate::app::ScrollSnapshot;
 use crate::config;
 use crate::config::SortPreference;
 use crate::ui::file_list::{self, ROW_HEIGHT, TableHeaderParams};
@@ -126,6 +127,23 @@ pub fn handle_clipboard_operations(
     }
 
     true
+}
+
+/// Returns the scroll offset that aligns the end of the list with the bottom
+/// of the viewport, if the previous frame revealed the last row only partially.
+///
+/// Continuous scrolling can stop with the final row clipped by the bottom
+/// edge, which reads as "end of list" even though a fraction of a row is still
+/// unscrolled. When less than one row of scroll remains, the scroll should
+/// snap to the end so the last entry is always shown in full.
+fn scroll_end_snap_target(snapshot: ScrollSnapshot, spaced_row_height: f32) -> Option<f32> {
+    let max_offset = snapshot.content_height - snapshot.viewport_height;
+    if max_offset <= 0.0 {
+        // The whole list fits in the viewport, nothing to scroll.
+        return None;
+    }
+    let remainder = max_offset - snapshot.offset_y;
+    (remainder > 0.0 && remainder < spaced_row_height).then_some(max_offset)
 }
 
 fn scroll_by_filtered_index(
@@ -345,6 +363,16 @@ pub fn draw(app: &mut Kiorg, ui: &mut Ui, width: f32, height: f32) {
                 let ui_spacing = ui.spacing().item_spacing.y;
                 let spaced_row_height = ROW_HEIGHT + ui_spacing;
 
+                // If the previous frame left the last row only partially
+                // revealed, complete the scroll. Runs before selection
+                // handling so an explicit scroll request can still override it.
+                if let Some(snapshot) = app.scroll_state
+                    && let Some(max_offset) =
+                        scroll_end_snap_target(snapshot, spaced_row_height)
+                {
+                    scroll_area = scroll_area.vertical_scroll_offset(max_offset);
+                }
+
                 if app.ensure_selected_visible {
                     if let Some(selected_entry) = tab_ref.selected_entry() {
                         // Find the position of the selected entry in the filtered list
@@ -368,7 +396,11 @@ pub fn draw(app: &mut Kiorg, ui: &mut Ui, width: f32, height: f32) {
 
                 let current_dragged_file = app.get_dragged_file().map(|p| p.to_path_buf());
                 // Draw the rows within the scroll area
-                scroll_area.show_rows(ui, ROW_HEIGHT, total_rows, |scroll_ui, row_range| {
+                // rustfmt::skip keeps the large row-drawing closure at its
+                // original indentation, so binding the output for the scroll
+                // snapshot below does not reindent the whole body.
+                #[rustfmt::skip]
+                let scroll_out = scroll_area.show_rows(ui, ROW_HEIGHT, total_rows, |scroll_ui, row_range| {
                     // Calculate width considering potential scrollbar
                     // Use available_width which accounts for parent layouts and scrollbars automatically
                     let available_width = scroll_ui.available_width();
@@ -556,6 +588,14 @@ pub fn draw(app: &mut Kiorg, ui: &mut Ui, width: f32, height: f32) {
                         });
                     } // End row loop
                 }); // End show_rows
+
+                // Remember this frame's scroll geometry so the next frame can
+                // align the end of the list (see `scroll_end_snap_target`).
+                app.scroll_state = Some(ScrollSnapshot {
+                    offset_y: scroll_out.state.offset.y,
+                    content_height: scroll_out.content_size.y,
+                    viewport_height: scroll_out.inner_rect.height(),
+                });
             })
             .response; // End inner ui.vertical and get its response
 
@@ -708,4 +748,192 @@ fn handle_file_drop(ctx: &egui::Context, app: &mut Kiorg) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::Harness;
+    use tempfile::tempdir;
+
+    fn snapshot(offset_y: f32, content_height: f32, viewport_height: f32) -> ScrollSnapshot {
+        ScrollSnapshot {
+            offset_y,
+            content_height,
+            viewport_height,
+        }
+    }
+
+    #[test]
+    fn test_scroll_end_snap_target_snaps_when_last_row_partially_revealed() {
+        // 60 rows of 20pt + 3pt spacing: content 1397pt, viewport 700pt,
+        // max offset 697pt. Parked half a row short of the end.
+        let snap = snapshot(685.0, 1397.0, 700.0);
+        assert_eq!(
+            scroll_end_snap_target(snap, 23.0),
+            Some(697.0),
+            "a partially revealed last row should snap to the end"
+        );
+    }
+
+    #[test]
+    fn test_scroll_end_snap_target_no_snap_with_more_than_a_row_remaining() {
+        let snap = snapshot(600.0, 1397.0, 700.0);
+        assert_eq!(
+            scroll_end_snap_target(snap, 23.0),
+            None,
+            "mid-list positions must not snap"
+        );
+    }
+
+    #[test]
+    fn test_scroll_end_snap_target_no_snap_when_already_at_end() {
+        let snap = snapshot(697.0, 1397.0, 700.0);
+        assert_eq!(scroll_end_snap_target(snap, 23.0), None);
+    }
+
+    #[test]
+    fn test_scroll_end_snap_target_no_snap_when_list_fits_viewport() {
+        let snap = snapshot(0.0, 500.0, 700.0);
+        assert_eq!(scroll_end_snap_target(snap, 23.0), None);
+    }
+
+    #[test]
+    fn test_scroll_end_snap_target_no_snap_on_transient_overshoot() {
+        // The offset can transiently exceed the max until egui clamps it.
+        let snap = snapshot(750.0, 1397.0, 700.0);
+        assert_eq!(scroll_end_snap_target(snap, 23.0), None);
+    }
+
+    fn create_test_files(dir: &std::path::Path, count: usize) {
+        for i in 0..count {
+            std::fs::write(dir.join(format!("file_{i:03}.txt")), "x").unwrap();
+        }
+    }
+
+    fn build_harness<'a>(
+        temp_dir: &'a tempfile::TempDir,
+        config_dir: &'a tempfile::TempDir,
+    ) -> Harness<'a, Kiorg> {
+        Harness::builder()
+            .with_size(egui::vec2(800.0, 800.0))
+            .with_max_steps(20)
+            .build_eframe(|cc| {
+                Kiorg::new(
+                    cc,
+                    Some(temp_dir.path().to_path_buf()),
+                    Some(config_dir.path().to_path_buf()),
+                )
+                .expect("failed to create Kiorg app")
+            })
+    }
+
+    fn wheel_to(harness: &mut Harness<'_, Kiorg>, target_offset: f32) {
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(400.0, 400.0)));
+        harness.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -target_offset),
+            modifiers: egui::Modifiers::default(),
+            phase: egui::TouchPhase::Move,
+        });
+    }
+
+    /// Steps until the scroll offset stops changing (egui delivers wheel
+    /// deltas across frames via its scroll inertia animation).
+    fn step_until_scroll_settles(harness: &mut Harness<'_, Kiorg>, max_steps: usize) -> f32 {
+        let mut last = harness
+            .state()
+            .scroll_state
+            .expect("scroll state recorded")
+            .offset_y;
+        for _ in 0..max_steps {
+            harness.step();
+            let current = harness
+                .state()
+                .scroll_state
+                .expect("scroll state recorded")
+                .offset_y;
+            if (current - last).abs() < 0.5 {
+                return current;
+            }
+            last = current;
+        }
+        last
+    }
+
+    #[test]
+    fn test_scroll_snaps_to_end_when_last_row_partially_revealed() {
+        let temp_dir = tempdir().unwrap();
+        let config_dir = tempdir().unwrap();
+        create_test_files(temp_dir.path(), 40);
+
+        let mut harness = build_harness(&temp_dir, &config_dir);
+        harness.step();
+
+        let initial = harness.state().scroll_state.expect("scroll state recorded");
+        assert_eq!(initial.offset_y, 0.0, "list should start unscrolled");
+        let max_offset = initial.content_height - initial.viewport_height;
+        assert!(max_offset > 0.0, "list should overflow the viewport");
+
+        // Stop scrolling with only a fraction of a row left: the last row is
+        // cut off by the bottom edge, which used to persist as a stable state.
+        // egui delivers the wheel delta across frames (scroll inertia), so
+        // step until the stored state first becomes a "last row partially
+        // revealed" one; without the snap it would persist there.
+        let peek_offset = max_offset - 10.0;
+        wheel_to(&mut harness, peek_offset);
+
+        let mut peek_remainder = None;
+        for _ in 0..15 {
+            harness.step();
+            let snapshot = harness.state().scroll_state.expect("scroll state recorded");
+            let remainder = max_offset - snapshot.offset_y;
+            if remainder > 0.0 && remainder < 23.0 {
+                peek_remainder = Some(remainder);
+                break;
+            }
+            assert!(
+                remainder >= 23.0,
+                "scroll stopped short of the target without snapping, remainder {remainder}"
+            );
+        }
+        peek_remainder.expect("scroll never reached the partially revealed state");
+
+        // The following frames must complete the scroll on their own.
+        let settled = step_until_scroll_settles(&mut harness, 10);
+        assert!(
+            (settled - max_offset).abs() < 2.0,
+            "scroll should settle at the end, got {} (max {max_offset})",
+            settled
+        );
+    }
+
+    #[test]
+    fn test_scroll_does_not_snap_when_more_than_a_row_remains() {
+        let temp_dir = tempdir().unwrap();
+        let config_dir = tempdir().unwrap();
+        create_test_files(temp_dir.path(), 40);
+
+        let mut harness = build_harness(&temp_dir, &config_dir);
+        harness.step();
+
+        let initial = harness.state().scroll_state.expect("scroll state recorded");
+        let max_offset = initial.content_height - initial.viewport_height;
+
+        // Mid-list position: more than one row of scroll remains, so the
+        // offset must stay where the user left it.
+        let target = max_offset - 40.0;
+        wheel_to(&mut harness, target);
+        let settled = step_until_scroll_settles(&mut harness, 15);
+
+        assert!(
+            (settled - target).abs() < 2.0,
+            "mid-list scroll must not snap, got {} (expected {})",
+            settled,
+            target
+        );
+    }
 }
