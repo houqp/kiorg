@@ -3,14 +3,14 @@
 use std::io::BufRead;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock};
 
 use egui::RichText;
-use egui_extras::syntax_highlighting::{CodeTheme, SyntectSettings};
 use file_type::FileType;
 use humansize::{BINARY, format_size};
 use syntect::{
     dumps,
+    highlighting::ThemeSet,
     parsing::{SyntaxReference, SyntaxSet},
 };
 
@@ -20,19 +20,10 @@ use crate::models::dir_entry::DirEntryMeta;
 use crate::models::preview_content::PreviewContent;
 use crate::ui::preview::loading::load_preview_async;
 
-static SYNTECT_SETTINGS: OnceLock<SyntectSettings> = OnceLock::new();
-
-fn get_syntect_settings() -> &'static SyntectSettings {
-    SYNTECT_SETTINGS.get_or_init(|| egui_extras::syntax_highlighting::SyntectSettings {
-        ps: dumps::from_uncompressed_data(yazi_prebuilt::syntaxes())
-            .expect("Failed to load syntect syntax"),
-        ..Default::default()
-    })
-}
-
-fn get_syntax_set() -> &'static SyntaxSet {
-    &get_syntect_settings().ps
-}
+static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(|| {
+    dumps::from_uncompressed_data(yazi_prebuilt::syntaxes()).expect("Failed to load syntect syntax")
+});
+static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 
 /// Render text content
 pub fn render(ui: &mut egui::Ui, text: &str, colors: &AppColors) {
@@ -40,7 +31,7 @@ pub fn render(ui: &mut egui::Ui, text: &str, colors: &AppColors) {
 }
 
 pub fn find_syntax_from_path(path: &std::path::Path) -> Option<&'static SyntaxReference> {
-    let syntaxes = get_syntax_set();
+    let syntaxes = &*SYNTAXES;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy())
@@ -69,19 +60,62 @@ pub fn find_syntax_from_path(path: &std::path::Path) -> Option<&'static SyntaxRe
     None
 }
 
-/// Render syntax highlighted code content
-pub fn render_highlighted(ui: &mut egui::Ui, text: &str, language: &'static str) {
-    let theme = CodeTheme::from_memory(ui.ctx(), ui.style());
-    let syntect_settings = get_syntect_settings();
-    let layout_job = egui_extras::syntax_highlighting::highlight_with(
-        ui.ctx(),
-        ui.style(),
-        &theme,
-        text,
-        language,
-        syntect_settings,
-    );
+/// Build a syntax-highlighted `LayoutJob` on any thread (e.g. background preview worker)
+/// using syntect directly so the UI thread never blocks on highlighting.
+fn build_highlighted_layout_job(
+    text: &str,
+    syntax: &SyntaxReference,
+    font_size: f32,
+) -> egui::text::LayoutJob {
+    use egui::{Color32, FontId, TextFormat};
+    use syntect::easy::HighlightLines;
+    use syntect::highlighting::FontStyle;
 
+    let theme = &THEMES.themes["base16-mocha.dark"];
+    let mut highlighter = HighlightLines::new(syntax, theme);
+    let mut job = egui::text::LayoutJob::default();
+    let font_id = FontId::monospace(font_size);
+
+    for line in syntect::util::LinesWithEndings::from(text) {
+        if let Ok(ranges) = highlighter.highlight_line(line, &SYNTAXES) {
+            for (style, piece) in ranges {
+                let fg =
+                    Color32::from_rgb(style.foreground.r, style.foreground.g, style.foreground.b);
+                let italics = style.font_style.contains(FontStyle::ITALIC);
+                let underline = if style.font_style.contains(FontStyle::UNDERLINE) {
+                    egui::Stroke::new(1.0_f32, fg)
+                } else {
+                    egui::Stroke::NONE
+                };
+                job.append(
+                    piece,
+                    0.0,
+                    TextFormat {
+                        font_id: font_id.clone(),
+                        color: fg,
+                        italics,
+                        underline,
+                        ..Default::default()
+                    },
+                );
+            }
+        } else {
+            job.append(
+                line,
+                0.0,
+                TextFormat {
+                    font_id: font_id.clone(),
+                    color: Color32::LIGHT_GRAY,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    job
+}
+
+pub fn render_highlighted(ui: &mut egui::Ui, code: &Arc<egui::text::LayoutJob>) {
     let available_size = ui.available_size();
     let spacing = ui.spacing().item_spacing;
     // Wrap the label in a container with dark background for consistency across all themes
@@ -91,7 +125,7 @@ pub fn render_highlighted(ui: &mut egui::Ui, text: &str, language: &'static str)
         .show(ui, |ui| {
             // Make the frame take up all available width
             ui.set_min_width(available_size.x - 2.0 * spacing.x);
-            ui.add(egui::Label::new(layout_job).selectable(true));
+            ui.add(egui::Label::new(Arc::clone(code)).selectable(true));
         });
 }
 
@@ -101,7 +135,7 @@ pub fn render_empty(ui: &mut egui::Ui, colors: &AppColors) {
 }
 
 /// Load text content asynchronously
-pub fn load_async(app: &mut Kiorg, entry: DirEntryMeta, file_size: u64) {
+pub fn load_async(app: &mut Kiorg, entry: DirEntryMeta, file_size: u64, font_size: f32) {
     load_preview_async(app, entry, move |entry| {
         // Check if file size is larger than 1MB (1,048,576 bytes)
         const MAX_PREVIEW_SIZE: u64 = 1_048_576;
@@ -117,8 +151,8 @@ pub fn load_async(app: &mut Kiorg, entry: DirEntryMeta, file_size: u64) {
         let path = &entry.path;
 
         if let Some(syntax) = find_syntax_from_path(path) {
-            // For supported languages, load the full file for syntax highlighting
-            load_full_text(path, Some(syntax.name.as_str()))
+            // For supported languages, load the full file and compute syntax-highlighted LayoutJob on the worker thread
+            load_full_text(path, syntax, font_size)
         } else {
             // For other files, use the truncated preview
             try_load_utf8_str(path.clone(), file_size)
@@ -195,29 +229,17 @@ pub fn render_generic_file(path: PathBuf, size: u64) -> Result<PreviewContent, S
 /// Load full text content
 pub fn load_full_text(
     path: &std::path::Path,
-    lang: Option<&'static str>,
+    syntax: &SyntaxReference,
+    font_size: f32,
 ) -> Result<PreviewContent, String> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => {
-            // Use provided language or detect from extension
-            let lang_name = lang.or_else(|| find_syntax_from_path(path).map(|s| s.name.as_str()));
-            if let Some(language) = lang_name {
-                Ok(PreviewContent::HighlightedCode { content, language })
-            } else {
-                Ok(PreviewContent::text(content))
-            }
-        }
-        Err(_) => {
-            // If UTF-8 reading fails, try to read as bytes and convert with lossy conversion
-            // Don't use syntax highlighting for lossy converted content as it may be corrupted
-            match std::fs::read(path) {
-                Ok(bytes) => {
-                    let content = String::from_utf8_lossy(&bytes).to_string();
-                    Ok(PreviewContent::text(content))
-                }
-                Err(e) => Err(format!("Failed to read file: {e}")),
-            }
-        }
+    let bytes = std::fs::read(path).map_err(|e| format!("Failed to read file: {e}"))?;
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => Ok(PreviewContent::HighlightedCode(Arc::new(
+            build_highlighted_layout_job(text, syntax, font_size),
+        ))),
+        Err(_) => Ok(PreviewContent::text(
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )),
     }
 }
 
@@ -484,5 +506,34 @@ mod tests {
 
         let syntax = find_syntax_from_path(unknown_file.path());
         assert!(syntax.is_none());
+    }
+
+    #[test]
+    fn test_build_highlighted_layout_job_preserves_text_and_multiline_state() {
+        let input = "/* comment line 1\r\ncomment line 2 */\nlet answer = 42;";
+        let font_size = 15.0;
+        let syntax = SYNTAXES.find_syntax_by_extension("rs").unwrap();
+        let job = build_highlighted_layout_job(input, syntax, font_size);
+
+        // Exact text preservation including CRLF and missing trailing newline
+        assert_eq!(job.text, input);
+        assert!(!job.sections.is_empty());
+
+        // Every section uses the requested monospace font size
+        for section in &job.sections {
+            assert_eq!(section.format.font_id, egui::FontId::monospace(font_size));
+        }
+
+        // Multiline block comment state carries across lines and differs from code keywords
+        let color_for = |needle: &str| {
+            let offset = input.find(needle).expect("needle in input");
+            job.sections
+                .iter()
+                .find(|s| s.byte_range.start <= offset && offset < s.byte_range.end)
+                .map(|s| s.format.color)
+                .expect("section covering needle")
+        };
+        assert_eq!(color_for("comment line 1"), color_for("comment line 2"));
+        assert_ne!(color_for("comment line 2"), color_for("let"));
     }
 }

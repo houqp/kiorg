@@ -6,6 +6,28 @@ use tempfile::tempdir;
 use ui_test_helpers::create_harness;
 
 #[test]
+fn teleport_resets_selection_when_filtering_to_one_match() {
+    let root = tempdir().unwrap();
+    let target = root.path().join("unique_destination");
+    std::fs::create_dir(&target).unwrap();
+    let mut harness = create_harness(&root);
+    harness.state_mut().navigate_to_dir(target.clone());
+    harness.state_mut().navigate_to_dir(root.path().to_owned());
+    harness.state_mut().show_popup = Some(PopupType::Teleport(Default::default()));
+    harness.step();
+    harness.key_press(egui::Key::ArrowDown);
+    harness.step();
+    harness.event(egui::Event::Text("unique_destination".into()));
+    harness.step();
+    harness.key_press(egui::Key::Enter);
+    harness.step();
+    assert_eq!(
+        harness.state().tab_manager.current_tab_ref().current_path,
+        target
+    );
+}
+
+#[test]
 fn test_teleport_nonexistent_directory_shows_error_and_removes_from_history() {
     // Create a temporary directory for testing
     let temp_dir = tempdir().unwrap();
@@ -64,21 +86,15 @@ fn test_teleport_nonexistent_directory_shows_error_and_removes_from_history() {
     ));
     harness.step();
 
-    // Verify the teleport popup is open
-    assert!(
-        matches!(harness.state().show_popup, Some(PopupType::Teleport(_))),
-        "Teleport popup should be open"
-    );
+    // Verify the teleport popup is open and its cached search results omit the deleted directory
+    let Some(PopupType::Teleport(state)) = &harness.state().show_popup else {
+        panic!("Teleport popup should be open");
+    };
 
-    // The search results should not include the deleted directory since it was removed
-    // from the visit history and get_search_results filters out non-existent paths
-    let search_results =
-        kiorg::ui::popup::teleport::get_search_results("", &harness.state().visit_history);
-
-    // The deleted directory should not appear in search results
-    let contains_deleted_dir = search_results
+    let contains_deleted_dir = state
+        .cached_results
         .iter()
-        .any(|result| result.item.entry.path == test_dir);
+        .any(|result| result.item.path == test_dir);
     assert!(
         !contains_deleted_dir,
         "Deleted directory should not appear in teleport search results"

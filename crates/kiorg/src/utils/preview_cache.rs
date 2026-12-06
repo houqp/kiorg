@@ -109,6 +109,37 @@ pub fn get_cache_path(key: &str) -> Option<PathBuf> {
     })
 }
 
+type CacheSaveTask = Box<dyn FnOnce() + Send>;
+
+const CACHE_SAVE_QUEUE_CAPACITY: usize = 16;
+
+pub fn save_preview_async<F>(task: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    use std::sync::{LazyLock, mpsc};
+    static SENDER: LazyLock<mpsc::SyncSender<CacheSaveTask>> = LazyLock::new(|| {
+        let (tx, rx) = mpsc::sync_channel::<CacheSaveTask>(CACHE_SAVE_QUEUE_CAPACITY);
+        std::thread::spawn(move || {
+            for job in rx {
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+                    tracing::error!("Preview cache worker task panicked: {:?}", payload);
+                }
+            }
+        });
+        tx
+    });
+    match SENDER.try_send(Box::new(task)) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(_)) => {
+            tracing::debug!("Preview cache save queue full; skipping cache write")
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+            tracing::error!("Preview cache worker disconnected")
+        }
+    }
+}
+
 pub fn save_preview(
     key: &str,
     cached: &CachedPreviewContent,

@@ -599,26 +599,21 @@ impl TabManager {
         self.show_hidden = !self.show_hidden;
     }
 
-    pub fn refresh_entries(&mut self) {
-        // Store sort settings before borrowing self mutably
+    pub fn refresh_parent_entries(&mut self) {
         let sort_column = self.sort_column;
         let sort_order = self.sort_order;
         let show_hidden = self.show_hidden;
 
         let tab = self.current_tab_mut();
-        let current_path = tab.current_path.clone(); // Get current path from the tab
+        let current_path = tab.current_path.clone();
 
-        // Path changed or first load, perform full refresh
-        // --- Start: Parent Directory Logic ---
         tab.parent_entries.clear();
-        tab.parent_selected_index = 0; // Default selection
+        tab.parent_selected_index = 0;
 
         if let Some(parent) = current_path.parent() {
             tab.parent_entries = read_dir_entries(parent, show_hidden);
-            // Sort parent entries using the global sort settings
             sort_entries_by(&mut tab.parent_entries, sort_column, sort_order);
 
-            // Find current directory in parent entries after sorting
             if let Some(pos) = tab
                 .parent_entries
                 .iter()
@@ -626,8 +621,19 @@ impl TabManager {
             {
                 tab.parent_selected_index = pos;
             }
-        } // else: No parent (e.g., root), parent_entries remains empty
-        // --- End: Parent Directory Logic ---
+        }
+    }
+
+    pub fn refresh_entries(&mut self) {
+        self.refresh_parent_entries();
+
+        // Store sort settings before borrowing self mutably
+        let sort_column = self.sort_column;
+        let sort_order = self.sort_order;
+        let show_hidden = self.show_hidden;
+
+        let tab = self.current_tab_mut();
+        let current_path = tab.current_path.clone();
 
         // --- Start: Current Directory Logic ---
         tab.entries = read_dir_entries(&current_path, show_hidden); // Read entries for the current path

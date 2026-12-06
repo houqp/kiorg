@@ -30,7 +30,7 @@ fn test_text_file_preview() {
 
     wait_for_condition(|| {
         match harness.state().preview_content.as_ref() {
-            Some(PreviewContent::Text(_)) | Some(PreviewContent::HighlightedCode { .. }) => true, // Text preview loaded
+            Some(PreviewContent::Text(_)) | Some(PreviewContent::HighlightedCode(_)) => true, // Text preview loaded
             _ => {
                 harness.step(); // Continue stepping until the text preview loads
                 false
@@ -46,12 +46,9 @@ fn test_text_file_preview() {
                 "Preview content should contain the text file content"
             );
         }
-        Some(PreviewContent::HighlightedCode {
-            content,
-            language: _,
-        }) => {
+        Some(PreviewContent::HighlightedCode(code)) => {
             assert!(
-                content.contains("This is a test text file content"),
+                code.text.contains("This is a test text file content"),
                 "Preview content should contain the text file content"
             );
         }
@@ -60,6 +57,20 @@ fn test_text_file_preview() {
         }
         None => panic!("Preview content should not be None"),
     }
+}
+
+#[test]
+fn refresh_empty_directory_clears_previous_preview() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("only.txt");
+    std::fs::write(&path, "previous selection").unwrap();
+    let mut harness = create_harness(&root);
+    harness.step();
+    assert!(harness.state().preview_content.is_some());
+    std::fs::remove_file(path).unwrap();
+    harness.state_mut().refresh_entries();
+    harness.step();
+    assert!(harness.state().preview_content.is_none());
 }
 
 /// Test for text preview of binary files

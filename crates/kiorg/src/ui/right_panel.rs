@@ -60,8 +60,8 @@ pub fn draw(app: &mut Kiorg, _ctx: &egui::Context, ui: &mut Ui, width: f32, heig
                     Some(PreviewContent::Text(text)) => {
                         preview::text::render(ui, text, colors);
                     }
-                    Some(PreviewContent::HighlightedCode { content, language }) => {
-                        preview::text::render_highlighted(ui, content, language);
+                    Some(PreviewContent::HighlightedCode(layout_job)) => {
+                        preview::text::render_highlighted(ui, layout_job);
                     }
                     Some(PreviewContent::PluginPreview { components }) => {
                         preview::plugin::render(
