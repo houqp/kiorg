@@ -65,6 +65,7 @@ impl FuzzySearchState {
 }
 
 /// Result of fuzzy matching with score.
+#[derive(Debug, Clone)]
 pub struct FuzzyMatchResult<T> {
     pub item: T,
     pub score: u16,

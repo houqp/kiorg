@@ -330,6 +330,31 @@ impl ImageMeta {
             _texture_handle: None, // No texture handle for URI-based images
         }
     }
+
+    /// Returns true if the loaded texture was downscaled below `available_width`
+    /// while the original image had higher resolution.
+    #[must_use]
+    pub fn is_undersized_for_width(&self, available_width: f32) -> bool {
+        let Some(tex) = &self._texture_handle else {
+            return false;
+        };
+        let target_width = available_width as u32;
+        if target_width == 0 {
+            return false;
+        }
+        let current_width = tex.size()[0] as u32;
+        if current_width.saturating_add(1) >= target_width {
+            return false;
+        }
+        original_width_from_metadata(&self.metadata).is_some_and(|orig_w| orig_w > current_width)
+    }
+}
+
+fn original_width_from_metadata(metadata: &HashMap<String, String>) -> Option<u32> {
+    metadata
+        .get(metadata::IMG_DIMENSIONS)
+        .and_then(|s| s.split('x').next())
+        .and_then(|w| w.parse::<u32>().ok())
 }
 
 /// Packed GPU vertex for the shared wgpu mesh preview (28 bytes).
@@ -400,16 +425,89 @@ impl std::fmt::Debug for MeshMeta {
     }
 }
 
+struct CachedGalley {
+    wrap_width: f32,
+    pixels_per_point: f32,
+    text_options: egui::epaint::text::TextOptions,
+    atlas_size: [usize; 2],
+    atlas_fill_ratio: f32,
+    galley: Arc<egui::Galley>,
+}
+
+/// Pre-computed syntax highlighted code layout job with a width- and atlas-keyed
+/// galley cache so `egui::Label` renders zero-copy on steady-state frames.
+#[derive(Clone)]
+pub struct HighlightedCode {
+    pub layout_job: Arc<egui::text::LayoutJob>,
+    cached_galley: Arc<Mutex<Option<CachedGalley>>>,
+}
+
+impl std::fmt::Debug for HighlightedCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HighlightedCode")
+            .field("text_len", &self.layout_job.text.len())
+            .field("sections", &self.layout_job.sections.len())
+            .finish()
+    }
+}
+
+impl HighlightedCode {
+    #[must_use]
+    pub fn new(layout_job: egui::text::LayoutJob) -> Self {
+        Self {
+            layout_job: Arc::new(layout_job),
+            cached_galley: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.layout_job.text
+    }
+
+    pub fn galley(&self, ui: &egui::Ui, wrap_width: f32) -> Arc<egui::Galley> {
+        let pixels_per_point = ui.ctx().pixels_per_point();
+        ui.fonts_mut(|f| {
+            let atlas_size = f.font_image_size();
+            let atlas_fill_ratio = f.font_atlas_fill_ratio();
+            let text_options = f.options();
+
+            if let Ok(guard) = self.cached_galley.lock()
+                && let Some(cached) = guard.as_ref()
+                && (cached.wrap_width - wrap_width).abs() < 0.5
+                && (cached.pixels_per_point - pixels_per_point).abs() < f32::EPSILON
+                && &cached.text_options == text_options
+                && cached.atlas_size == atlas_size
+                && atlas_fill_ratio >= cached.atlas_fill_ratio
+            {
+                return Arc::clone(&cached.galley);
+            }
+
+            let mut job = (*self.layout_job).clone();
+            job.wrap.max_width = wrap_width;
+            let galley = f.layout_job(job);
+            if let Ok(mut guard) = self.cached_galley.lock() {
+                *guard = Some(CachedGalley {
+                    wrap_width,
+                    pixels_per_point,
+                    text_options: *f.options(),
+                    atlas_size: f.font_image_size(),
+                    atlas_fill_ratio: f.font_atlas_fill_ratio(),
+                    galley: Arc::clone(&galley),
+                });
+            }
+            galley
+        })
+    }
+}
+
 /// Represents different types of preview content that can be displayed in the right panel
 #[derive(Clone, Debug)]
 pub enum PreviewContent {
     /// Text content to be displayed
     Text(String),
-    /// Syntax highlighted text content with language specification
-    HighlightedCode {
-        content: String,
-        language: &'static str,
-    },
+    /// Pre-computed syntax highlighted code layout job
+    HighlightedCode(HighlightedCode),
     /// Plugin-generated preview content
     PluginPreview { components: Vec<RenderedComponent> },
     /// Image content with metadata
@@ -714,6 +812,32 @@ pub struct CachedImageMeta {
     pub uri: Option<String>,
 }
 
+impl CachedImageMeta {
+    /// Returns true if the cached image was downscaled below `available_width`
+    /// while the original image had higher resolution.
+    #[must_use]
+    pub fn is_undersized_for_width(&self, available_width: f32) -> bool {
+        let Some(bytes) = self.cache_bytes.as_deref() else {
+            return false;
+        };
+        let target_width = available_width as u32;
+        if target_width == 0 {
+            return false;
+        }
+        let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
+        else {
+            return false;
+        };
+        let Ok((cached_width, _)) = reader.into_dimensions() else {
+            return false;
+        };
+        if cached_width.saturating_add(1) >= target_width {
+            return false;
+        }
+        original_width_from_metadata(&self.metadata).is_some_and(|orig_w| orig_w > cached_width)
+    }
+}
+
 #[derive(Archive, Deserialize, Serialize, CheckBytes)]
 pub struct CachedRenderedImageComponent {
     pub uid: String,
@@ -960,5 +1084,58 @@ impl CachedPreviewContent {
                 Ok(PreviewContent::Ebook(ebook_meta))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_cached_image(
+        cached_w: u32,
+        cached_h: u32,
+        orig_w: u32,
+        orig_h: u32,
+    ) -> CachedImageMeta {
+        let img = image::RgbaImage::new(cached_w, cached_h);
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+
+        let mut meta = HashMap::new();
+        meta.insert(
+            metadata::IMG_DIMENSIONS.to_string(),
+            format!("{orig_w}x{orig_h} pixels"),
+        );
+
+        CachedImageMeta {
+            title: "test.png".to_string(),
+            metadata: meta,
+            exif_data: None,
+            cache_bytes: Some(png_bytes),
+            uri: None,
+        }
+    }
+
+    #[test]
+    fn test_cached_image_undersized_detection() {
+        // Cached at 300px from a 1000px original: undersized for a 600px viewport, OK for 300px
+        let downscaled = make_cached_image(300, 200, 1000, 667);
+        assert!(downscaled.is_undersized_for_width(600.0));
+        assert!(!downscaled.is_undersized_for_width(300.0));
+        assert!(!downscaled.is_undersized_for_width(200.0));
+
+        // 1px rounding difference (e.g., 599px cached for a 600px viewport) should still hit cache
+        let rounded = make_cached_image(599, 337, 1920, 1080);
+        assert!(!rounded.is_undersized_for_width(600.0));
+        assert!(rounded.is_undersized_for_width(601.0));
+
+        // Cached at original 200px: never undersized even for a 600px viewport
+        let full_res_small = make_cached_image(200, 200, 200, 200);
+        assert!(!full_res_small.is_undersized_for_width(600.0));
     }
 }

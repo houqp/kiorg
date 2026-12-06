@@ -54,13 +54,12 @@ pub fn read_dir_entries(path: &Path) -> Result<Vec<DirectoryEntry>, String> {
 
     for entry_result in read_dir {
         let entry = entry_result.map_err(|e| format!("Failed to read directory entry: {e}"))?;
-        let path = entry.path();
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let is_dir = path.is_dir();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = match entry.file_type() {
+            Ok(ft) if ft.is_symlink() => entry.path().is_dir(),
+            Ok(ft) => ft.is_dir(),
+            Err(_) => entry.path().is_dir(),
+        };
 
         entries.push(DirectoryEntry { name, is_dir });
     }

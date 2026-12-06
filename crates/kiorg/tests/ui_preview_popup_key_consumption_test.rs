@@ -67,7 +67,7 @@ fn test_preview_popup_consumes_number_keys() {
 
     // Wait for the text preview to load
     wait_for_condition(|| match harness.state().preview_content.as_ref() {
-        Some(PreviewContent::HighlightedCode { .. }) => true,
+        Some(PreviewContent::HighlightedCode(_)) => true,
         Some(PreviewContent::Loading { .. }) => {
             harness.step();
             false
@@ -80,7 +80,7 @@ fn test_preview_popup_consumes_number_keys() {
 
     // Verify text preview is loaded
     match harness.state().preview_content.as_ref() {
-        Some(PreviewContent::HighlightedCode { .. }) => {}
+        Some(PreviewContent::HighlightedCode(_)) => {}
         other => panic!("Preview content should be HighlightedCode, got {other:?}"),
     }
 
@@ -181,7 +181,7 @@ fn test_preview_popup_consumes_other_keys() {
 
     // Wait for the text preview to load
     wait_for_condition(|| match harness.state().preview_content.as_ref() {
-        Some(PreviewContent::HighlightedCode { .. }) => true,
+        Some(PreviewContent::HighlightedCode(_)) => true,
         Some(PreviewContent::Loading { .. }) => {
             harness.step();
             false

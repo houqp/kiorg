@@ -201,18 +201,27 @@ pub fn update_selected_cache(app: &mut Kiorg, ctx: &egui::Context) {
 
     let cache_key = preview_cache::calculate_cache_key(&entry.meta);
     if let Some(cached) = preview_cache::load_preview(&cache_key) {
-        match cached.try_into_preview_content(ctx) {
-            Ok(content) => {
-                app.preview_content = Some(content);
-                return;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to load cached preview for {:?}: {}",
-                    entry.meta.path,
-                    e
-                );
-                preview_cache::delete_preview(&cache_key);
+        let is_undersized_image = matches!(
+            &cached,
+            crate::models::preview_content::CachedPreviewContent::Image(img_meta)
+                if img_meta.is_undersized_for_width(app.calculate_right_panel_width(ctx))
+        );
+        if is_undersized_image {
+            preview_cache::delete_preview(&cache_key);
+        } else {
+            match cached.try_into_preview_content(ctx) {
+                Ok(content) => {
+                    app.preview_content = Some(content);
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to load cached preview for {:?}: {}",
+                        entry.meta.path,
+                        e
+                    );
+                    preview_cache::delete_preview(&cache_key);
+                }
             }
         }
     }
@@ -292,7 +301,8 @@ pub fn update_selected_cache(app: &mut Kiorg, ctx: &egui::Context) {
                 app.preview_content = Some(PreviewContent::text("Empty file".to_string()));
                 return;
             }
-            text::load_async(app, entry.meta.clone(), size);
+            let font_size = ctx.global_style().text_styles[&egui::TextStyle::Monospace].size;
+            text::load_async(app, entry.meta.clone(), size, font_size);
         }
     }
 }

@@ -133,12 +133,12 @@ pub fn extract_ebook_metadata(entry: DirEntryMeta) -> Result<EbookMeta, String> 
 
     let meta = EbookMeta::new(metadata.clone(), cover_data, None, page_count, path);
 
-    // Spawn background task to encode and save cache after metadata is resolved
+    // Queue cache save on shared background worker after metadata is resolved
     if let ImageSource::Bytes { bytes, .. } = &meta.cover {
         let title_clone = meta.title.clone();
         let raw_bytes = bytes.to_vec();
 
-        std::thread::spawn(move || {
+        preview_cache::save_preview_async(move || {
             let mut png_bytes = Vec::new();
 
             // Convert the cover image to PNG for consistency

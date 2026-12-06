@@ -234,26 +234,11 @@ pub fn extract_pdf_metadata(
     let title = metadata.get(metadata::PDF_TITLE).cloned();
     let page_count = doc.page_count();
 
-    // Create cache bytes first
-    let mut cache_bytes = Vec::new();
-    let img = image::RgbaImage::from_raw(
-        rendered.width as u32,
-        rendered.height as u32,
-        rendered.pixel_data,
-    )
-    .ok_or_else(|| "Failed to create RgbaImage from raw pixel data".to_string())?;
-    image::DynamicImage::ImageRgba8(img)
-        .write_to(
-            &mut std::io::Cursor::new(&mut cache_bytes),
-            image::ImageFormat::Png,
-        )
-        .map_err(|e| format!("Failed to encode PDF cover as PNG: {e}"))?;
-
     let meta = crate::models::preview_content::PdfMeta::new(
         rendered.img_source,
         Some(rendered.texture_handle),
         metadata.clone(),
-        title.clone(),
+        title,
         page_count,
         path,
     );
@@ -261,9 +246,24 @@ pub fn extract_pdf_metadata(
     let title_clone = meta.title.clone();
     let current_page_clone = meta.current_page;
     let page_count_clone = meta.page_count;
+    let pixel_data = rendered.pixel_data;
+    let width = rendered.width as u32;
+    let height = rendered.height as u32;
 
-    // Spawn background task to save cache
-    std::thread::spawn(move || {
+    // Encode PNG and save cache on shared background worker
+    preview_cache::save_preview_async(move || {
+        let Some(img) = image::RgbaImage::from_raw(width, height, pixel_data) else {
+            tracing::warn!("Failed to create RgbaImage from raw PDF pixel data for cache");
+            return;
+        };
+        let mut cache_bytes = Vec::new();
+        if let Err(e) = image::DynamicImage::ImageRgba8(img).write_to(
+            &mut std::io::Cursor::new(&mut cache_bytes),
+            image::ImageFormat::Png,
+        ) {
+            tracing::warn!("Failed to encode PDF cover as PNG for cache: {e}");
+            return;
+        }
         let cached = CachedPreviewContent::Pdf(CachedPdfMeta {
             file_id: file_id_clone,
             title: title_clone,

@@ -64,19 +64,13 @@ fn test_teleport_nonexistent_directory_shows_error_and_removes_from_history() {
     ));
     harness.step();
 
-    // Verify the teleport popup is open
-    assert!(
-        matches!(harness.state().show_popup, Some(PopupType::Teleport(_))),
-        "Teleport popup should be open"
-    );
+    // Verify the teleport popup is open and its cached search results omit the deleted directory
+    let Some(PopupType::Teleport(state)) = &harness.state().show_popup else {
+        panic!("Teleport popup should be open");
+    };
 
-    // The search results should not include the deleted directory since it was removed
-    // from the visit history and get_search_results filters out non-existent paths
-    let search_results =
-        kiorg::ui::popup::teleport::get_search_results("", &harness.state().visit_history);
-
-    // The deleted directory should not appear in search results
-    let contains_deleted_dir = search_results
+    let contains_deleted_dir = state
+        .cached_results()
         .iter()
         .any(|result| result.item.entry.path == test_dir);
     assert!(

@@ -78,32 +78,19 @@ pub fn render(ui: &mut egui::Ui, entries: &[TarEntry], colors: &AppColors) {
 pub fn read_tar_entries(entry: DirEntryMeta) -> Result<Vec<TarEntry>, String> {
     let path = &entry.path;
     let file = File::open(path).map_err(|e| format!("Failed to open tar file: {e}"))?;
+    let buf_reader = BufReader::new(file);
 
-    // Try to determine if it's compressed by the file extension
-    let mut archive: Box<dyn std::io::Read> = Box::new(BufReader::new(file));
-
-    // Handle compressed tar files
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        match ext.to_lowercase().as_str() {
-            "gz" | "tgz" => {
-                let file =
-                    File::open(path).map_err(|e| format!("Failed to reopen tar.gz file: {e}"))?;
-                let gz = flate2::read::GzDecoder::new(BufReader::new(file));
-                archive = Box::new(gz);
-            }
-            "bz2" | "tbz" | "tbz2" => {
-                let file =
-                    File::open(path).map_err(|e| format!("Failed to reopen tar.bz2 file: {e}"))?;
-                let bz2 = bzip2::read::BzDecoder::new(BufReader::new(file));
-                archive = Box::new(bz2);
-            }
-            _ => {
-                let file =
-                    File::open(path).map_err(|e| format!("Failed to reopen tar file: {e}"))?;
-                archive = Box::new(BufReader::new(file));
-            }
-        }
-    }
+    // Handle compressed tar files based on extension without reopening the file
+    let archive: Box<dyn std::io::Read> = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase)
+        .as_deref()
+    {
+        Some("gz" | "tgz") => Box::new(flate2::read::GzDecoder::new(buf_reader)),
+        Some("bz2" | "tbz" | "tbz2") => Box::new(bzip2::read::BzDecoder::new(buf_reader)),
+        _ => Box::new(buf_reader),
+    };
 
     let mut tar = Archive::new(archive);
     let mut entries = Vec::new();
@@ -134,9 +121,9 @@ pub fn read_tar_entries(entry: DirEntryMeta) -> Result<Vec<TarEntry>, String> {
         });
     }
 
-    // Spawn background task to save cache
+    // Queue cache save on shared background worker
     let cached = CachedPreviewContent::Tar(entries.clone());
-    std::thread::spawn(move || {
+    preview_cache::save_preview_async(move || {
         let cache_key = preview_cache::calculate_cache_key(&entry);
         if let Err(e) = preview_cache::save_preview(&cache_key, &cached) {
             tracing::warn!("Failed to save tar preview cache: {}", e);

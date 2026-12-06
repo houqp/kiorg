@@ -337,12 +337,9 @@ fn test_ui_navigation_mouse_click_selects_and_previews() {
                 "Preview content should contain 'Content of b.txt'"
             );
         }
-        Some(PreviewContent::HighlightedCode {
-            content,
-            language: _,
-        }) => {
+        Some(PreviewContent::HighlightedCode(code)) => {
             assert!(
-                content.contains("Content of b.txt"),
+                code.text().contains("Content of b.txt"),
                 "Preview content should contain 'Content of b.txt'"
             );
         }

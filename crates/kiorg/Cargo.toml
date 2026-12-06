@@ -1,6 +1,6 @@
 [package]
 name = "kiorg"
-version = "1.7.1"
+version = "1.7.2"
 edition = "2024"
 rust-version = "1.97.1"
 authors = ["houqp"]
@@ -42,7 +42,7 @@ dirs = "7"
 open = "5"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 notify = "9"
-egui_extras = { version = "0.34", features = ["all_loaders", "syntect"] }
+egui_extras = { version = "0.34", features = ["all_loaders"] }
 
 rkyv = { version = "0.8.18", features = ["bytecheck", "std"] }
 bytecheck = "0.8.3"
@@ -77,6 +77,7 @@ semver = "1.0"
 # code highlight
 yazi-prebuilt = { version = "0.1.0" }
 syntect = { version = "5", default-features = false, features = [
+    "default-themes",
     "parsing",
     "plist-load",
     "regex-onig",
