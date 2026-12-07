@@ -3,14 +3,12 @@ use std::path::PathBuf;
 
 use crate::app::Clipboard;
 use crate::app::Kiorg;
+use crate::app::ScrollSnapshot;
 use crate::config;
 use crate::config::SortPreference;
 use crate::ui::file_list::{self, ROW_HEIGHT, TableHeaderParams};
 use crate::ui::popup::PopupType;
 use crate::utils::file_operations;
-
-// TODO: make this configurable
-const PADDING_ROWS: usize = 3;
 
 fn new_unique_path_name_for_paste(
     path: &std::path::Path,
@@ -128,62 +126,74 @@ pub fn handle_clipboard_operations(
     true
 }
 
-fn scroll_by_filtered_index(
-    mut scroll_area: egui::ScrollArea,
+/// Returns the scroll offset that keeps `scrolloff` context rows visible on
+/// both sides of the selected row, vim `'scrolloff'` style.
+///
+/// The selection must stay inside a band of offsets: at most `scrolloff`
+/// rows may sit above it, and the viewport must show at least `scrolloff`
+/// rows beneath it. Clamping the current offset into that band (and then
+/// into `[0, max_offset]`) degrades gracefully at the list boundaries —
+/// near the top or the bottom the view pins to the boundary, and when the
+/// scrolloff band is taller than the viewport the selected row is kept
+/// centered — so no per-direction special cases are needed.
+fn scrolloff_target(
+    current_offset: f32,
     filtered_index: usize,
-    scroll_range: Option<&std::ops::Range<usize>>,
     spaced_row_height: f32,
+    spacing_y: f32,
+    viewport_height: f32,
     total_rows: usize,
+    scrolloff: usize,
+) -> f32 {
+    let max_offset = (spaced_row_height * total_rows as f32 - spacing_y - viewport_height).max(0.0);
+    if max_offset <= 0.0 {
+        // The whole list fits in the viewport, nothing to scroll.
+        return 0.0;
+    }
+
+    // Offset upper bound: at most `scrolloff` rows above the selection.
+    // Offset lower bound: at least `scrolloff` rows below the selection.
+    let top_bound = filtered_index.saturating_sub(scrolloff) as f32 * spaced_row_height;
+    let bottom_bound = (((filtered_index + 1 + scrolloff) as f32 * spaced_row_height)
+        - spacing_y
+        - viewport_height)
+        .max(0.0);
+
+    let target = if bottom_bound <= top_bound {
+        current_offset.clamp(bottom_bound, top_bound)
+    } else {
+        // The scrolloff band is taller than the viewport: keep the selected
+        // row centered, which is how vim degrades a huge `'scrolloff'`.
+        filtered_index as f32 * spaced_row_height - (viewport_height - spaced_row_height) / 2.0
+    };
+    target.clamp(0.0, max_offset)
+}
+
+fn scroll_by_filtered_index(
+    scroll_area: egui::ScrollArea,
+    filtered_index: usize,
+    snapshot: Option<ScrollSnapshot>,
+    spaced_row_height: f32,
+    spacing_y: f32,
+    total_rows: usize,
+    scrolloff: usize,
 ) -> egui::ScrollArea {
-    // Return early if scroll_range is None
-    let Some(scroll_range) = scroll_range else {
+    // The snapshot lags one frame behind, which is fine: the band clamp only
+    // nudges the offset, and the next frame keeps converging into the band.
+    let Some(snapshot) = snapshot else {
         return scroll_area;
     };
 
-    // scroll_area will always be lagging one cycle behind, i.e. it shows the view port before
-    // current action has been processed
-    // range end is exclusive not inclusive, so subtract 1
-    let rows = scroll_range.end - scroll_range.start - 1;
-
-    // NOTE: for some reason, the range provided by show_rows has 2 more rows than what's visible
-    // on the viewport
-    let rows_offset = 2;
-
-    // where there are not enough entries to fill the viewport, just start from 0
-    // if filtered_index + rows_offset < rows || rows_offset > rows {
-    if filtered_index + PADDING_ROWS < rows || rows_offset > rows {
-        return scroll_area.vertical_scroll_offset(0.0);
-    }
-
-    let scroll_page_end_index = filtered_index + PADDING_ROWS + rows_offset;
-    // TODO: y offset is off for the last few rows, this is workaround to avoid
-    // excessive scroll when we reach the end
-    //
-    // note that we also need to check for scroll_range.end so jumping to the
-    // last page still works.
-    if filtered_index < scroll_range.end && scroll_page_end_index >= total_rows {
-        return scroll_area;
-    }
-
-    if filtered_index <= scroll_range.start + PADDING_ROWS {
-        // scrolling up, reached start of view port + row padding
-        // y for selected row
-        let entry_y = filtered_index as f32 * spaced_row_height;
-        // 3 rows before the selected row
-        let scroll_y = spaced_row_height.mul_add(-(PADDING_ROWS as f32), entry_y);
-        scroll_area = scroll_area.vertical_scroll_offset(scroll_y.max(0.0));
-    } else if scroll_page_end_index >= scroll_range.end {
-        // scrolling down, reached end of view port + row padding
-        let entry_y = filtered_index as f32 * spaced_row_height; // y for selected row
-        let scroll_y = entry_y
-            // adjust by 3 rows after the selected row
-            + spaced_row_height * PADDING_ROWS as f32
-            // find y for first row in the viewport
-            - ((rows - 1) as f32 * spaced_row_height);
-        scroll_area = scroll_area.vertical_scroll_offset(scroll_y.max(0.0));
-    }
-
-    scroll_area
+    let target = scrolloff_target(
+        snapshot.offset_y,
+        filtered_index,
+        spaced_row_height,
+        spacing_y,
+        snapshot.viewport_height,
+        total_rows,
+        scrolloff,
+    );
+    scroll_area.vertical_scroll_offset(target)
 }
 
 /// Enum to represent actions triggered by the context menu.
@@ -357,9 +367,11 @@ pub fn draw(app: &mut Kiorg, ui: &mut Ui, width: f32, height: f32) {
                             scroll_area = scroll_by_filtered_index(
                                 scroll_area,
                                 filtered_index,
-                                app.scroll_range.as_ref(),
+                                app.scroll_state,
                                 spaced_row_height,
+                                ui_spacing,
                                 total_rows,
+                                app.config.scrolloff(),
                             );
                         }
                     }
@@ -368,194 +380,209 @@ pub fn draw(app: &mut Kiorg, ui: &mut Ui, width: f32, height: f32) {
 
                 let current_dragged_file = app.get_dragged_file().map(|p| p.to_path_buf());
                 // Draw the rows within the scroll area
-                scroll_area.show_rows(ui, ROW_HEIGHT, total_rows, |scroll_ui, row_range| {
-                    // Calculate width considering potential scrollbar
-                    // Use available_width which accounts for parent layouts and scrollbars automatically
-                    let available_width = scroll_ui.available_width();
-                    scroll_ui.set_min_width(available_width);
+                let scroll_out =
+                    scroll_area.show_rows(ui, ROW_HEIGHT, total_rows, |scroll_ui, row_range| {
+                        // Calculate width considering potential scrollbar
+                        // Use available_width which accounts for parent layouts and scrollbars automatically
+                        let available_width = scroll_ui.available_width();
+                        scroll_ui.set_min_width(available_width);
 
-                    if filtered_indices.is_empty() {
-                        scroll_ui.label("No matching entries found.");
-                        return;
-                    }
-                    app.scroll_range = Some(row_range.clone());
-                    let selection_range = tab_ref.get_range_selection_range();
+                        if filtered_indices.is_empty() {
+                            scroll_ui.label("No matching entries found.");
+                            return;
+                        }
+                        app.scroll_range = Some(row_range.clone());
+                        let selection_range = tab_ref.get_range_selection_range();
 
-                    for row_index in row_range {
-                        // Get the entry and original index for the current visible row from the filtered list
-                        let original_index = filtered_indices[row_index];
-                        let entry = &tab_ref.entries[original_index];
+                        for row_index in row_range {
+                            // Get the entry and original index for the current visible row from the filtered list
+                            let original_index = filtered_indices[row_index];
+                            let entry = &tab_ref.entries[original_index];
 
-                        let is_selected = original_index == tab_ref.selected_index;
+                            let is_selected = original_index == tab_ref.selected_index;
 
-                        // Check if this entry is in the range selection range
-                        let is_in_range_selection = if let Some((start, end)) = selection_range {
-                            original_index >= start && original_index <= end
-                        } else {
-                            false
-                        };
-                        let is_marked = tab_ref.marked_entries.contains(&entry.meta.path)
-                            || is_in_range_selection;
-
-                        let being_opened = match app.files_being_opened.get(&entry.meta.path) {
-                            Some(signal) => {
-                                if signal.load(std::sync::atomic::Ordering::Relaxed) {
-                                    true
-                                } else {
-                                    // trim hashmap to keep it lean
-                                    app.files_being_opened.remove(&entry.meta.path);
-                                    false
-                                }
-                            }
-                            None => false,
-                        };
-
-                        // Check if this entry is in the clipboard as a cut or copy operation
-                        let (is_in_cut_clipboard, is_in_copy_clipboard) = match &app.clipboard {
-                            Some(Clipboard::Cut(paths)) if paths.contains(&entry.meta.path) => {
-                                (true, false)
-                            }
-                            Some(Clipboard::Copy(paths)) if paths.contains(&entry.meta.path) => {
-                                (false, true)
-                            }
-                            _ => (false, false),
-                        };
-
-                        // Check if this entry is being dragged or is a drag target
-                        let is_drag_source = is_drag_active
-                            && current_dragged_file
-                                .as_ref()
-                                .map(|dragged| dragged == &entry.meta.path)
-                                .unwrap_or(false);
-
-                        // Draw the row and get its response
-                        let row_response = file_list::draw_entry_row(
-                            scroll_ui,
-                            file_list::EntryRowParams {
-                                entry,
-                                is_selected,
-                                colors: &app.colors,
-                                is_marked,
-                                is_bookmarked: app.bookmarks.contains(&entry.meta.path),
-                                is_being_opened: being_opened,
-                                is_in_cut_clipboard,
-                                is_in_copy_clipboard,
-                                is_drag_source,
-                                is_drag_active,
-                            },
-                        );
-
-                        // Draw inline rename TextEdit overlay if this row is being renamed
-                        if inline_rename_index == Some(original_index)
-                            && let Some(ref mut rename_name) = inline_rename_name
-                        {
-                            let (name_rect, name_width) =
-                                file_list::name_column_rect(row_response.rect);
-                            scroll_ui
-                                .painter()
-                                .rect_filled(name_rect, 0.0, app.colors.bg_selected);
-
-                            let mut child_ui =
-                                scroll_ui.new_child(egui::UiBuilder::new().max_rect(name_rect));
-                            child_ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                            child_ui.style_mut().spacing.button_padding = egui::vec2(0.0, 0.0);
-
-                            let font_id = egui::FontId::proportional(14.0);
-                            let te_id = egui::Id::new("inline_rename_textedit");
-
-                            let name_color = if is_in_cut_clipboard {
-                                app.colors.error
-                            } else if is_in_copy_clipboard {
-                                app.colors.success
-                            } else if entry.is_dir {
-                                app.colors.fg_folder
+                            // Check if this entry is in the range selection range
+                            let is_in_range_selection = if let Some((start, end)) = selection_range
+                            {
+                                original_index >= start && original_index <= end
                             } else {
-                                app.colors.fg
+                                false
+                            };
+                            let is_marked = tab_ref.marked_entries.contains(&entry.meta.path)
+                                || is_in_range_selection;
+
+                            let being_opened = match app.files_being_opened.get(&entry.meta.path) {
+                                Some(signal) => {
+                                    if signal.load(std::sync::atomic::Ordering::Relaxed) {
+                                        true
+                                    } else {
+                                        // trim hashmap to keep it lean
+                                        app.files_being_opened.remove(&entry.meta.path);
+                                        false
+                                    }
+                                }
+                                None => false,
                             };
 
-                            let te = egui::TextEdit::singleline(rename_name)
-                                .id(te_id)
-                                .frame(egui::Frame::NONE)
-                                .margin(egui::Margin {
-                                    left: 0,
-                                    right: 0,
-                                    top: 2,
-                                    bottom: 2,
-                                })
-                                .desired_width(name_width)
-                                .font(font_id)
-                                .text_color(name_color);
-
-                            child_ui.visuals_mut().selection.bg_fill =
-                                app.colors.highlight.gamma_multiply(0.4);
-
-                            let te_response = child_ui.add(te);
-
-                            if te_response.lost_focus() {
-                                if scroll_ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                    inline_rename_confirm = true;
-                                } else {
-                                    inline_rename_cancel = true;
+                            // Check if this entry is in the clipboard as a cut or copy operation
+                            let (is_in_cut_clipboard, is_in_copy_clipboard) = match &app.clipboard {
+                                Some(Clipboard::Cut(paths)) if paths.contains(&entry.meta.path) => {
+                                    (true, false)
                                 }
-                            } else if !te_response.has_focus() {
-                                te_response.request_focus();
-                                let stem_len = entry
-                                    .meta
-                                    .path
-                                    .file_stem()
-                                    .and_then(|s| s.to_str())
-                                    .map(|s| s.chars().count())
-                                    .unwrap_or_else(|| rename_name.chars().count());
-                                if let Some(mut state) =
-                                    egui::TextEdit::load_state(scroll_ui.ctx(), te_id)
+                                Some(Clipboard::Copy(paths))
+                                    if paths.contains(&entry.meta.path) =>
                                 {
-                                    state.cursor.set_char_range(Some(
-                                        egui::text_selection::CCursorRange::two(
-                                            egui::text::CCursor::new(0),
-                                            egui::text::CCursor::new(stem_len),
-                                        ),
-                                    ));
-                                    state.store(scroll_ui.ctx(), te_id);
+                                    (false, true)
+                                }
+                                _ => (false, false),
+                            };
+
+                            // Check if this entry is being dragged or is a drag target
+                            let is_drag_source = is_drag_active
+                                && current_dragged_file
+                                    .as_ref()
+                                    .map(|dragged| dragged == &entry.meta.path)
+                                    .unwrap_or(false);
+
+                            // Draw the row and get its response
+                            let row_response = file_list::draw_entry_row(
+                                scroll_ui,
+                                file_list::EntryRowParams {
+                                    entry,
+                                    is_selected,
+                                    colors: &app.colors,
+                                    is_marked,
+                                    is_bookmarked: app.bookmarks.contains(&entry.meta.path),
+                                    is_being_opened: being_opened,
+                                    is_in_cut_clipboard,
+                                    is_in_copy_clipboard,
+                                    is_drag_source,
+                                    is_drag_active,
+                                },
+                            );
+
+                            // Draw inline rename TextEdit overlay if this row is being renamed
+                            if inline_rename_index == Some(original_index)
+                                && let Some(ref mut rename_name) = inline_rename_name
+                            {
+                                let (name_rect, name_width) =
+                                    file_list::name_column_rect(row_response.rect);
+                                scroll_ui.painter().rect_filled(
+                                    name_rect,
+                                    0.0,
+                                    app.colors.bg_selected,
+                                );
+
+                                let mut child_ui =
+                                    scroll_ui.new_child(egui::UiBuilder::new().max_rect(name_rect));
+                                child_ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                                child_ui.style_mut().spacing.button_padding = egui::vec2(0.0, 0.0);
+
+                                let font_id = egui::FontId::proportional(14.0);
+                                let te_id = egui::Id::new("inline_rename_textedit");
+
+                                let name_color = if is_in_cut_clipboard {
+                                    app.colors.error
+                                } else if is_in_copy_clipboard {
+                                    app.colors.success
+                                } else if entry.is_dir {
+                                    app.colors.fg_folder
+                                } else {
+                                    app.colors.fg
+                                };
+
+                                let te = egui::TextEdit::singleline(rename_name)
+                                    .id(te_id)
+                                    .frame(egui::Frame::NONE)
+                                    .margin(egui::Margin {
+                                        left: 0,
+                                        right: 0,
+                                        top: 2,
+                                        bottom: 2,
+                                    })
+                                    .desired_width(name_width)
+                                    .font(font_id)
+                                    .text_color(name_color);
+
+                                child_ui.visuals_mut().selection.bg_fill =
+                                    app.colors.highlight.gamma_multiply(0.4);
+
+                                let te_response = child_ui.add(te);
+
+                                if te_response.lost_focus() {
+                                    if scroll_ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                        inline_rename_confirm = true;
+                                    } else {
+                                        inline_rename_cancel = true;
+                                    }
+                                } else if !te_response.has_focus() {
+                                    te_response.request_focus();
+                                    let stem_len = entry
+                                        .meta
+                                        .path
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .map(|s| s.chars().count())
+                                        .unwrap_or_else(|| rename_name.chars().count());
+                                    if let Some(mut state) =
+                                        egui::TextEdit::load_state(scroll_ui.ctx(), te_id)
+                                    {
+                                        state.cursor.set_char_range(Some(
+                                            egui::text_selection::CCursorRange::two(
+                                                egui::text::CCursor::new(0),
+                                                egui::text::CCursor::new(stem_len),
+                                            ),
+                                        ));
+                                        state.store(scroll_ui.ctx(), te_id);
+                                    }
                                 }
                             }
-                        }
 
-                        // Check for clicks to update selection state (captured outside)
-                        if row_response.clicked() {
-                            new_selected_index = Some(original_index);
-                        }
-                        // double_clicked() and clicked() return true at the same time
-                        if row_response.double_clicked() {
-                            // Check for double-clicks to navigate or open files
-                            double_clicked_path = Some(entry.meta.path.clone());
-                        } else if row_response.drag_started() {
-                            // Start dragging files or directories
-                            drag_started_source = Some(entry.meta.path.clone());
-                        } else if is_drag_active
+                            // Check for clicks to update selection state (captured outside)
+                            if row_response.clicked() {
+                                new_selected_index = Some(original_index);
+                            }
+                            // double_clicked() and clicked() return true at the same time
+                            if row_response.double_clicked() {
+                                // Check for double-clicks to navigate or open files
+                                double_clicked_path = Some(entry.meta.path.clone());
+                            } else if row_response.drag_started() {
+                                // Start dragging files or directories
+                                drag_started_source = Some(entry.meta.path.clone());
+                            } else if is_drag_active
                             && !is_drag_source
                             && entry.is_dir
                             && primary_pointer_released
                             // Handle drop onto folders - check if mouse was released over this entry
                             && row_response.hovered()
-                        {
-                            drop_target_folder = Some(entry.meta.path.clone());
-                        }
+                            {
+                                drop_target_folder = Some(entry.meta.path.clone());
+                            }
 
-                        // --- Add Context Menu for Rows ---
-                        row_response.context_menu(|menu_ui| {
-                            new_selected_index = Some(original_index);
-                            // Capture the action, don't perform it yet
-                            // Pass only the necessary booleans, not the whole app
-                            let has_marked_entries = !tab_ref.marked_entries.is_empty();
-                            context_menu_action = show_context_menu(
-                                menu_ui,
-                                app.clipboard.is_some(),
-                                true,
-                                has_marked_entries,
-                            );
-                        });
-                    } // End row loop
-                }); // End show_rows
+                            // --- Add Context Menu for Rows ---
+                            row_response.context_menu(|menu_ui| {
+                                new_selected_index = Some(original_index);
+                                // Capture the action, don't perform it yet
+                                // Pass only the necessary booleans, not the whole app
+                                let has_marked_entries = !tab_ref.marked_entries.is_empty();
+                                context_menu_action = show_context_menu(
+                                    menu_ui,
+                                    app.clipboard.is_some(),
+                                    true,
+                                    has_marked_entries,
+                                );
+                            });
+                        } // End row loop
+                    }); // End show_rows
+
+                // Remember this frame's scroll geometry so the next frame can
+                // keep the configured scrolloff context rows around the
+                // selection (see `scrolloff_target`).
+                app.scroll_state = Some(ScrollSnapshot {
+                    offset_y: scroll_out.state.offset.y,
+                    content_height: scroll_out.content_size.y,
+                    viewport_height: scroll_out.inner_rect.height(),
+                });
             })
             .response; // End inner ui.vertical and get its response
 
@@ -708,4 +735,89 @@ fn handle_file_drop(ctx: &egui::Context, app: &mut Kiorg) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scrolloff_target;
+
+    /// 40 rows of 20pt + 3pt spacing: content 917pt, viewport 751pt, max
+    /// offset 166pt. `current` mirrors the offset before the selection moved.
+    fn scrolloff(
+        current: f32,
+        filtered_index: usize,
+        viewport_height: f32,
+        scrolloff_rows: usize,
+    ) -> f32 {
+        scrolloff_target(
+            current,
+            filtered_index,
+            23.0,
+            3.0,
+            viewport_height,
+            40,
+            scrolloff_rows,
+        )
+    }
+
+    #[test]
+    fn test_scrolloff_mid_list_does_not_move() {
+        // Selection well inside the band: nothing to do.
+        assert_eq!(scrolloff(0.0, 20, 751.0, 3), 0.0);
+        assert_eq!(scrolloff(120.0, 20, 751.0, 3), 120.0);
+    }
+
+    #[test]
+    fn test_scrolloff_keeps_rows_below_selection() {
+        // Walking down: the band's lower bound scrolls just enough to keep
+        // three rows visible below the selection (one row per step).
+        assert_eq!(scrolloff(0.0, 29, 751.0, 3), 5.0);
+        assert_eq!(scrolloff(5.0, 30, 751.0, 3), 28.0);
+        assert_eq!(scrolloff(28.0, 31, 751.0, 3), 51.0);
+    }
+
+    #[test]
+    fn test_scrolloff_pins_to_end_when_tail_cannot_fill_scrolloff() {
+        // Selecting entry 37 of 40: only three rows exist below, so the view
+        // pins to the end of the list — entries 38-40 all visible, handle
+        // flush with the bottom of the track.
+        assert_eq!(scrolloff(143.0, 36, 751.0, 3), 166.0);
+        assert_eq!(scrolloff(166.0, 37, 751.0, 3), 166.0);
+        assert_eq!(scrolloff(166.0, 39, 751.0, 3), 166.0);
+        // One row earlier the view stops one row short of the end.
+        assert_eq!(scrolloff(143.0, 35, 751.0, 3), 143.0);
+    }
+
+    #[test]
+    fn test_scrolloff_keeps_rows_above_selection() {
+        // Walking up: the band's upper bound scrolls just enough to keep
+        // three rows visible above the selection.
+        assert_eq!(scrolloff(166.0, 10, 751.0, 3), 161.0);
+        // At the very top the view returns fully to the start.
+        assert_eq!(scrolloff(166.0, 2, 751.0, 3), 0.0);
+    }
+
+    #[test]
+    fn test_scrolloff_zero_only_keeps_selection_visible() {
+        // scrolloff = 0: the view follows just enough to keep the selection
+        // inside the viewport, vim's default-off behavior.
+        assert_eq!(scrolloff(0.0, 20, 751.0, 0), 0.0);
+        assert_eq!(scrolloff(100.0, 37, 751.0, 0), 120.0);
+    }
+
+    #[test]
+    fn test_scrolloff_centers_selection_when_band_does_not_fit() {
+        // Viewport (100pt, ~4 rows) smaller than the scrolloff band
+        // (2 * 3 + 1 = 7 rows): keep the selected row centered.
+        assert_eq!(scrolloff(400.0, 20, 100.0, 3), 421.5);
+        // The centering target is still clamped to the list boundaries.
+        assert_eq!(scrolloff(400.0, 0, 100.0, 3), 0.0);
+        assert_eq!(scrolloff(400.0, 39, 100.0, 3), 817.0);
+    }
+
+    #[test]
+    fn test_scrolloff_whole_list_fits_viewport() {
+        // 40 rows fit in a 1000pt viewport: nothing to scroll.
+        assert_eq!(scrolloff(120.0, 20, 1000.0, 3), 0.0);
+    }
 }
