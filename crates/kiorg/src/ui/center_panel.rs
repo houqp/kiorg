@@ -306,7 +306,8 @@ pub fn draw(app: &mut Kiorg, ui: &mut Ui, width: f32, height: f32) {
     // Extract inline rename state to avoid borrow conflicts in the closure
     let mut inline_rename_name: Option<String> =
         app.inline_rename.as_ref().map(|r| r.new_name.clone());
-    let inline_rename_index: Option<usize> = app.inline_rename.as_ref().map(|r| r.original_index);
+    let inline_rename_path: Option<PathBuf> =
+        app.inline_rename.as_ref().map(|r| r.original_path.clone());
     let mut inline_rename_confirm = false;
     let mut inline_rename_cancel = false;
 
@@ -341,6 +342,13 @@ pub fn draw(app: &mut Kiorg, ui: &mut Ui, width: f32, height: f32) {
                 // Get the current tab reference for reading
                 let tab_ref = app.tab_manager.current_tab_ref();
                 let filtered_indices = tab_ref.get_cached_filtered_entries();
+                if let Some(ref rename_path) = inline_rename_path
+                    && !filtered_indices
+                        .iter()
+                        .any(|&idx| tab_ref.entries[idx].meta.path == *rename_path)
+                {
+                    inline_rename_cancel = true;
+                }
 
                 ui.set_min_height(available_height);
                 ui.set_max_height(available_height); // Constrain the inner vertical area
@@ -462,7 +470,7 @@ pub fn draw(app: &mut Kiorg, ui: &mut Ui, width: f32, height: f32) {
                             );
 
                             // Draw inline rename TextEdit overlay if this row is being renamed
-                            if inline_rename_index == Some(original_index)
+                            if inline_rename_path.as_deref() == Some(entry.meta.path.as_path())
                                 && let Some(ref mut rename_name) = inline_rename_name
                             {
                                 let (name_rect, name_width) =
@@ -517,13 +525,9 @@ pub fn draw(app: &mut Kiorg, ui: &mut Ui, width: f32, height: f32) {
                                     }
                                 } else if !te_response.has_focus() {
                                     te_response.request_focus();
-                                    let stem_len = entry
-                                        .meta
-                                        .path
-                                        .file_stem()
-                                        .and_then(|s| s.to_str())
-                                        .map(|s| s.chars().count())
-                                        .unwrap_or_else(|| rename_name.chars().count());
+                                    let stem_len = crate::ui::rename::editable_stem(rename_name)
+                                        .chars()
+                                        .count();
                                     if let Some(mut state) =
                                         egui::TextEdit::load_state(scroll_ui.ctx(), te_id)
                                     {

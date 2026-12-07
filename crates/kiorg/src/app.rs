@@ -607,6 +607,23 @@ impl Kiorg {
         // Always ensure selection is visible and invalidate preview cache
         self.ensure_selected_visible = true;
         self.cached_preview_path = None; // Invalidate preview cache
+
+        if let Some(rename) = &self.inline_rename {
+            let tab = self.tab_manager.current_tab_mut();
+            let rename_index = tab
+                .entries
+                .iter()
+                .position(|e| e.meta.path == rename.original_path);
+            let is_visible =
+                rename_index.is_some_and(|idx| tab.get_cached_filtered_entries().contains(&idx));
+            if let Some(idx) = rename_index
+                && is_visible
+            {
+                tab.update_selection(idx);
+            } else {
+                self.cancel_rename();
+            }
+        }
     }
 
     pub fn set_selection(&mut self, index: usize) {
@@ -648,7 +665,7 @@ impl Kiorg {
         let tab = self.tab_manager.current_tab_mut();
         if let Some(entry) = tab.selected_entry() {
             self.inline_rename = Some(Rename {
-                original_index: tab.selected_index,
+                original_path: entry.meta.path.clone(),
                 original_name: entry.name.clone(),
                 new_name: entry.name.clone(),
             });
@@ -656,17 +673,27 @@ impl Kiorg {
     }
 
     pub fn confirm_rename(&mut self) {
-        let Some(rename) = self.inline_rename.take() else {
+        let Some(rename) = self.inline_rename.as_ref() else {
             return;
         };
-        let new_name = rename.new_name.trim().to_string();
+        let new_name = rename.new_name.trim();
 
         if new_name.is_empty() || new_name == rename.original_name {
+            self.cancel_rename();
             return;
         }
 
+        if let Some(message) = crate::ui::rename::invalid_filename_message(new_name) {
+            self.notify_error(message);
+            return;
+        }
+
+        let original_path = rename.original_path.clone();
+        let new_name = new_name.to_owned();
+        self.cancel_rename();
+
         let tab = self.tab_manager.current_tab_mut();
-        if let Some(entry) = tab.entries.get(tab.selected_index) {
+        if let Some(entry) = tab.entries.iter().find(|e| e.meta.path == original_path) {
             let parent = entry.meta.path.parent().unwrap_or(&tab.current_path);
             let new_path = parent.join(new_name);
 
