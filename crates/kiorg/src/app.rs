@@ -142,6 +142,20 @@ pub struct AppState {
     // Add more fields here in the future
 }
 
+/// Scroll area geometry captured from the previous frame, used to align the
+/// end of the file list with the bottom of the viewport.
+#[derive(Clone, Copy, Debug)]
+pub struct ScrollSnapshot {
+    pub offset_y: f32,
+    pub content_height: f32,
+    pub viewport_height: f32,
+    /// Whether the offset grew since the previous snapshot, i.e. the user was
+    /// scrolling toward the end of the list. The end snap only arms while
+    /// scrolling toward the end so upward scrolling near the bottom is never
+    /// pulled back.
+    pub moved_toward_end: bool,
+}
+
 pub struct Kiorg {
     // Tab manager for file navigation
     pub tab_manager: TabManager,
@@ -165,6 +179,7 @@ pub struct Kiorg {
     // fields that get reset after changing directories
     // TODO: will it crash the app if large amount of entries are deleted in the same dir?
     pub scroll_range: Option<std::ops::Range<usize>>,
+    pub scroll_state: Option<ScrollSnapshot>,
     // Popup management
     pub show_popup: Option<PopupType>,
     pub clipboard: Option<Clipboard>,
@@ -351,6 +366,7 @@ impl Kiorg {
             cached_preview_path: None,
             preview_content: None,
             scroll_range: None,
+            scroll_state: None,
             show_popup: None,
             clipboard: None,
             search_bar: SearchBar::new(),
@@ -813,6 +829,7 @@ impl Kiorg {
         self.prev_path = Some(path);
         // Reset scroll_range to None when navigating to a new directory
         self.scroll_range = None;
+        self.scroll_state = None;
         // Exit range selection mode when changing directories
         tab.range_selection_start = None;
         self.search_bar.close();
