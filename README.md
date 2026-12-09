@@ -74,6 +74,11 @@ order = "Ascending"         # Sort order: "Ascending" or "Descending"
 [layout]
 preview = 0.5 # Increase preview default width ratio to 50%
 
+# Keep N context rows visible on both sides of the selected row when
+# navigating with the keyboard, vim 'scrolloff' style (optional, default: 3)
+[navigation]
+scrolloff = 5
+
 # Override default shortcuts (optional)
 [shortcuts]
 MoveDown = [
