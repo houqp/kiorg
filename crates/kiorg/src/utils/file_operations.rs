@@ -26,12 +26,17 @@ pub fn copy_dir_recursively(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Returns true if a rename failed because src and dst are on different
+/// filesystems: EXDEV on Unix, ERROR_NOT_SAME_DEVICE on Windows.
+fn is_cross_device_error(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::CrossesDevices
+}
+
 /// Move a file or directory from src to dst, handling cross-device links by falling back to copy and delete.
 pub fn omni_rename(src: &Path, dst: &Path) -> std::io::Result<()> {
     match std::fs::rename(src, dst) {
         Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(18) => {
-            // Error 18 is "Invalid cross-device link"
+        Err(e) if is_cross_device_error(&e) => {
             if src.is_dir() {
                 copy_dir_recursively(src, dst)?;
                 std::fs::remove_dir_all(src)?;
@@ -59,5 +64,19 @@ mod tests {
         // Should return an error for non-existent paths
         let result = copy_dir_recursively(src, dst);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_is_cross_device_error() {
+        // EXDEV, returned by rename(2) on Linux and macOS
+        #[cfg(unix)]
+        let err = std::io::Error::from_raw_os_error(18);
+        // ERROR_NOT_SAME_DEVICE, returned on Windows when moving to another drive
+        #[cfg(windows)]
+        let err = std::io::Error::from_raw_os_error(17);
+        assert!(is_cross_device_error(&err));
+
+        let not_found = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(!is_cross_device_error(&not_found));
     }
 }
