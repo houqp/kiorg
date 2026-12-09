@@ -186,3 +186,87 @@ fn test_scrolloff_keeps_view_still_mid_list() {
         "selecting entry 20 should not scroll the view"
     );
 }
+
+/// Reproduction of the bug reported by houqp on #158: with the list
+/// wheel-scrolled to the bottom, clicking a visible row near the top of the
+/// viewport (inside the scrolloff band) must not scroll the view — mouse
+/// clicks move the selection only, vim `'scrolloff'` applies to keyboard
+/// navigation and jumps, not to pointing.
+#[test]
+fn test_click_does_not_scroll_when_view_detached_from_selection() {
+    let temp_dir = tempdir().unwrap();
+    let config_dir = tempdir().unwrap();
+    let paths: Vec<std::path::PathBuf> = (0..TOTAL_ENTRIES)
+        .map(|i| temp_dir.path().join(format!("file_{i:03}.txt")))
+        .collect();
+    create_test_files(&paths);
+    std::fs::write(config_dir.path().join("config.toml"), "").unwrap();
+
+    let mut harness = TestHarnessBuilder::new()
+        .with_temp_dir(&temp_dir)
+        .with_config_dir(config_dir)
+        .build();
+
+    // Wheel straight to the end of the list.
+    let initial = snapshot(&mut harness);
+    let max_offset = initial.content_height - initial.viewport_height;
+    assert!(max_offset > 0.0, "list should overflow the viewport");
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(400.0, 400.0)));
+    harness.input_mut().events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -max_offset),
+        modifiers: egui::Modifiers::default(),
+        phase: egui::TouchPhase::Move,
+    });
+    let snapped = settle(&mut harness);
+    assert!(
+        (snapped.offset_y - max_offset).abs() < 0.5,
+        "wheel should reach the end of the list, offset {} (max {})",
+        snapped.offset_y,
+        max_offset
+    );
+
+    // Click the first row of the viewport. With the view parked at the end,
+    // the top three rows sit inside the scrolloff band, so the old ensure-
+    // visible path used to yank the view away from the end on click.
+    // Layout: banner 27 + header row + 20pt rows (empirical, matches
+    // ui_navigation_test).
+    let click_y =
+        27.0 + kiorg::ui::style::HEADER_ROW_HEIGHT + 2.5 * kiorg::ui::file_list::ROW_HEIGHT;
+    let click_pos = egui::pos2(200.0, click_y);
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: click_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::default(),
+    });
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: click_pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::default(),
+    });
+    harness.step();
+    harness.step();
+
+    // Sanity check: the click must land on one of the first visible rows
+    // (the view shows entries ~8..40 of the sorted list).
+    let clicked = harness.state().tab_manager.current_tab_ref().selected_index;
+    eprintln!("[click-jump] clicked row index: {clicked}");
+    assert!(
+        (7..=11).contains(&clicked),
+        "click should land on one of the first visible rows, got {clicked}"
+    );
+
+    // The view must stay parked at the end.
+    let snap = settle(&mut harness);
+    assert!(
+        (snap.offset_y - max_offset).abs() < 0.5,
+        "clicking a visible row must not scroll the view, offset {} (max {})",
+        snap.offset_y,
+        max_offset
+    );
+}

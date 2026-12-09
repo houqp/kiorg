@@ -551,7 +551,13 @@ impl Kiorg {
             return;
         }
         tab.update_selection(index);
-        self.ensure_selected_visible = true;
+        // NOTE: no `ensure_selected_visible` here. This path is driven by
+        // mouse clicks on rows that are already visible, and pointing must
+        // never scroll the view — even when the user has wheeled the list to
+        // a position detached from the previous selection and clicks a row
+        // inside the scrolloff band (which used to yank the view on click).
+        // Keyboard navigation and jumps go through `move_selection`,
+        // `move_selection_by_page` and friends, which do set the flag.
         self.selection_changed = true;
     }
 
