@@ -137,7 +137,13 @@ pub fn get_path_components(path: &Path) -> Vec<(String, PathBuf)> {
             std::path::Component::Prefix(prefix) => match prefix.kind() {
                 std::path::Prefix::Disk(letter) | std::path::Prefix::VerbatimDisk(letter) => {
                     let drive = format!("{}:", letter as char);
-                    current = PathBuf::from(&drive);
+                    // Keep the root: `C:` alone is drive-relative, so every
+                    // component path would resolve against the cwd of the drive.
+                    current = if path.has_root() {
+                        PathBuf::from(format!("{drive}{}", std::path::MAIN_SEPARATOR))
+                    } else {
+                        PathBuf::from(&drive)
+                    };
                     components.push((drive, current.clone()));
                 }
                 std::path::Prefix::UNC(server, share)
@@ -351,6 +357,30 @@ mod tests {
         assert_eq!(components[0].1, PathBuf::from(".."));
         assert_eq!(components[1].1, PathBuf::from("../home"));
         assert_eq!(components[2].1, PathBuf::from("../home/user"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_drive_paths() {
+        // Clicking a component must navigate to an absolute path, not a
+        // drive-relative one like `C:Users` that resolves against the cwd.
+        let path = PathBuf::from(r"C:\Users\foo");
+        let components = get_path_components(&path);
+        assert_eq!(components.len(), 3);
+        assert_eq!(components[0].0, "C:");
+        assert_eq!(components[1].0, "Users");
+        assert_eq!(components[2].0, "foo");
+        assert_eq!(components[0].1, PathBuf::from(r"C:\"));
+        assert_eq!(components[1].1, PathBuf::from(r"C:\Users"));
+        assert_eq!(components[2].1, PathBuf::from(r"C:\Users\foo"));
+        assert!(components.iter().all(|(_, p)| p.is_absolute()));
+
+        // fs::canonicalize returns verbatim paths on Windows
+        let path = PathBuf::from(r"\\?\C:\Users\foo");
+        let components = get_path_components(&path);
+        assert_eq!(components.len(), 3);
+        assert_eq!(components[0].0, "C:");
+        assert!(components.iter().all(|(_, p)| p.is_absolute()));
     }
 
     #[test]
