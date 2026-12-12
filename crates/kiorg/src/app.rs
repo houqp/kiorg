@@ -89,10 +89,25 @@ const STATE_FILE_NAME: &str = "state.json";
 // Layout constants
 const PANEL_SPACING: f32 = 5.0; // Space between panels
 
-fn create_fs_watcher(
-    watch_dir: &Path,
-) -> Result<(notify::RecommendedWatcher, Arc<AtomicBool>), std::io::Error> {
+type WatchedCurrent = Arc<std::sync::Mutex<(PathBuf, PathBuf)>>;
+
+type FsWatcherSetup = (
+    notify::RecommendedWatcher,
+    Arc<AtomicBool>,
+    Arc<AtomicBool>,
+    WatchedCurrent,
+);
+
+fn watch_path_pair(path: &Path) -> (PathBuf, PathBuf) {
+    let raw = path.to_path_buf();
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| raw.clone());
+    (raw, canon)
+}
+
+fn create_fs_watcher(watch_dir: &Path) -> Result<FsWatcherSetup, std::io::Error> {
     let notify_fs_change = Arc::new(AtomicBool::new(false));
+    let notify_parent_fs_change = Arc::new(AtomicBool::new(false));
+    let watched_current = Arc::new(std::sync::Mutex::new(watch_path_pair(watch_dir)));
     let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
 
     let mut fs_watcher = match notify::recommended_watcher(tx) {
@@ -105,28 +120,51 @@ fn create_fs_watcher(
     }
 
     let notify_fs_change_clone = notify_fs_change.clone();
+    let notify_parent_fs_change_clone = notify_parent_fs_change.clone();
+    let watched_current_clone = watched_current.clone();
     std::thread::spawn(move || {
-        loop {
-            for res in &rx {
-                match res {
-                    Ok(event) => match event.kind {
-                        notify::EventKind::Remove(_)
-                        | notify::EventKind::Modify(_)
-                        | notify::EventKind::Create(_) => {
+        for res in rx {
+            match res {
+                Ok(event) => match event.kind {
+                    notify::EventKind::Remove(_)
+                    | notify::EventKind::Modify(_)
+                    | notify::EventKind::Create(_) => {
+                        let current = watched_current_clone.lock().ok().map(|p| p.clone());
+                        let affects_current = match &current {
+                            Some((raw, canon)) => {
+                                event.paths.is_empty()
+                                    || event.paths.iter().any(|p| {
+                                        p == raw
+                                            || p == canon
+                                            || p.parent() == Some(raw.as_path())
+                                            || p.parent() == Some(canon.as_path())
+                                    })
+                            }
+                            None => true,
+                        };
+                        if affects_current {
                             notify_fs_change_clone
                                 .store(true, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            notify_parent_fs_change_clone
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
                         }
-                        _ => {}
-                    },
-                    Err(e) => {
-                        eprintln!("File system watcher error: {e}");
                     }
+                    _ => {}
+                },
+                Err(e) => {
+                    eprintln!("File system watcher error: {e}");
                 }
             }
         }
     });
 
-    Ok((fs_watcher, notify_fs_change))
+    Ok((
+        fs_watcher,
+        notify_fs_change,
+        notify_parent_fs_change,
+        watched_current,
+    ))
 }
 
 /// Returns the fallback directory path to use when no valid path is available.
@@ -181,7 +219,10 @@ pub struct Kiorg {
     pub search_bar: SearchBar,
     pub terminal_ctx: Option<terminal::TerminalContext>,
     pub notify_fs_change: Arc<AtomicBool>,
+    notify_parent_fs_change: Arc<AtomicBool>,
     pub fs_watcher: notify::RecommendedWatcher,
+    watched_paths: Vec<PathBuf>,
+    watched_current: WatchedCurrent,
     // Track files that are currently being opened
     pub files_being_opened: HashMap<PathBuf, Arc<AtomicBool>>,
     // Async notification system for background operations
@@ -314,10 +355,11 @@ impl Kiorg {
             }
         };
 
-        let (fs_watcher, notify_fs_change) = match create_fs_watcher(initial_path.as_path()) {
-            Ok(watcher) => watcher,
-            Err(e) => return Err(KiorgError::WatcherError(e.to_string())),
-        };
+        let (fs_watcher, notify_fs_change, notify_parent_fs_change, watched_current) =
+            match create_fs_watcher(initial_path.as_path()) {
+                Ok(watcher) => watcher,
+                Err(e) => return Err(KiorgError::WatcherError(e.to_string())),
+            };
 
         let bookmarks = bookmark::load_bookmarks(config_dir_override.as_deref());
 
@@ -371,8 +413,11 @@ impl Kiorg {
             terminal_ctx: None,
             shutdown_requested: false,
             notify_fs_change,
+            notify_parent_fs_change,
             scroll_left_panel: false,
             fs_watcher,
+            watched_paths: vec![initial_path],
+            watched_current,
             visit_history,
             history_saver,
             dragged_file: None,
@@ -515,7 +560,51 @@ impl Kiorg {
         })
     }
 
+    fn sync_fs_watcher(&mut self) {
+        let current_path = self.tab_manager.current_tab_ref().current_path.clone();
+        if let Ok(mut cur) = self.watched_current.lock() {
+            *cur = watch_path_pair(&current_path);
+        }
+        let mut desired = Vec::with_capacity(2);
+        desired.push(current_path.clone());
+        if let Some(parent) = current_path.parent()
+            && parent != current_path
+        {
+            desired.push(parent.to_path_buf());
+        }
+
+        // Unwatch paths that are no longer the active directory or its parent
+        self.watched_paths.retain(|watched| {
+            if desired.contains(watched) {
+                true
+            } else {
+                let _ = self.fs_watcher.unwatch(watched.as_path());
+                false
+            }
+        });
+
+        for path in desired {
+            if self.watched_paths.contains(&path) {
+                continue;
+            }
+            match self
+                .fs_watcher
+                .watch(path.as_path(), RecursiveMode::NonRecursive)
+            {
+                Ok(()) => {
+                    self.watched_paths.push(path);
+                }
+                Err(e) => {
+                    if path == current_path {
+                        self.notify_error(format!("Failed to watch directory: {e}"));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn refresh_entries(&mut self) {
+        self.sync_fs_watcher();
         self.tab_manager.refresh_entries();
         // tab_manager.refresh_entries() will refresh both parent and current directory entries
         // so always refocus left panel after refresh
@@ -830,13 +919,14 @@ impl Kiorg {
         self.search_bar.close();
         // Reset filter when closing search bar
         tab.update_filtered_cache(&None, false, false);
+        let destination = tab.current_path.clone();
 
-        // Watch the new directory
-        if let Err(e) = self
-            .fs_watcher
-            .watch(tab.current_path.as_path(), RecursiveMode::NonRecursive)
-        {
-            self.notify_error(format!("Failed to watch directory: {e}"));
+        // Force re-registration for the destination on explicit navigation so a
+        // directory deleted and recreated at the same path (e.g., Linux inotify)
+        // regains a live watch.
+        if let Some(pos) = self.watched_paths.iter().position(|p| p == &destination) {
+            let stale = self.watched_paths.swap_remove(pos);
+            let _ = self.fs_watcher.unwatch(stale.as_path());
         }
 
         self.refresh_entries();
@@ -1137,8 +1227,13 @@ impl eframe::App for Kiorg {
 
         if self
             .notify_fs_change
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
         {
+            // Clear pending parent flag before refresh_entries() so events arriving
+            // during the scan remain pending for the next frame.
+            self.notify_parent_fs_change
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+
             // Store the currently selected file path in prev_path for refresh_entries to handle
             self.prev_path = {
                 let tab = self.tab_manager.current_tab_ref();
@@ -1146,9 +1241,23 @@ impl eframe::App for Kiorg {
             };
 
             self.refresh_entries();
+        } else if self
+            .notify_parent_fs_change
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.tab_manager.refresh_parent_entries();
+            self.scroll_left_panel = true;
+        }
 
-            self.notify_fs_change
-                .store(false, std::sync::atomic::Ordering::Relaxed);
+        // Reload the active image preview if the viewport widened beyond its downscaled texture
+        let image_undersized = matches!(
+            &self.preview_content,
+            Some(PreviewContent::Image(img_meta))
+                if img_meta.is_undersized_for_width(self.calculate_right_panel_width(ui))
+        );
+        if image_undersized {
+            self.cached_preview_path = None;
+            self.selection_changed = true;
         }
 
         // Update preview cache only if selection changed

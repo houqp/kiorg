@@ -223,3 +223,62 @@ fn test_external_directory_removal() {
         "External directory should disappear from the UI after removal"
     );
 }
+
+#[test]
+fn test_fs_watcher_restored_after_tab_switch() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let mut harness = create_harness(&dir_a);
+
+    // Open a second tab at dir_a and navigate it to dir_b
+    harness
+        .state_mut()
+        .tab_manager
+        .add_tab(dir_a.path().to_path_buf());
+    harness
+        .state_mut()
+        .navigate_to_dir(dir_b.path().to_path_buf());
+    harness.step();
+
+    // Switch back to the first tab (still at dir_a)
+    harness.state_mut().tab_manager.switch_to_tab(0);
+    harness.state_mut().refresh_entries();
+    harness.step();
+
+    // External file created in dir_a must still be picked up by the restored watch
+    let file_name = "after_tab_switch.txt";
+    File::create(dir_a.path().join(file_name)).expect("Failed to create file in dir_a");
+
+    wait_for_condition(
+        &mut harness,
+        |h| find_entry_index(h, file_name).is_some(),
+        "external file in tab 0 to appear after switching back from tab 1",
+    );
+}
+
+#[test]
+fn test_parent_directory_stays_watched_after_navigating_to_child() {
+    let parent_dir = tempdir().unwrap();
+    let child_dir = parent_dir.path().join("child");
+    fs::create_dir(&child_dir).unwrap();
+
+    let mut harness = create_harness(&parent_dir);
+    harness.state_mut().navigate_to_dir(child_dir);
+    harness.step();
+
+    let sibling_name = "new_sibling.txt";
+    File::create(parent_dir.path().join(sibling_name)).expect("Failed to create sibling file");
+
+    wait_for_condition(
+        &mut harness,
+        |h| {
+            h.state()
+                .tab_manager
+                .current_tab_ref()
+                .parent_entries
+                .iter()
+                .any(|e| e.name == sibling_name)
+        },
+        "new sibling in parent directory to appear in left panel",
+    );
+}

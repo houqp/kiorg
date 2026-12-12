@@ -6,7 +6,6 @@ use crate::ui::popup::fuzzy_search_popup::{
 use crate::visit_history::VisitHistoryEntry;
 use nucleo::{Config as NucleoConfig, Matcher, Utf32Str};
 use std::borrow::Cow;
-use std::path::PathBuf;
 
 static POPUP_CONFIG: FuzzySearchPopupConfig = FuzzySearchPopupConfig {
     title: "Teleport",
@@ -17,11 +16,30 @@ static POPUP_CONFIG: FuzzySearchPopupConfig = FuzzySearchPopupConfig {
 };
 
 /// State for the teleport popup
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct TeleportState {
     pub query: String,
     pub selected_index: usize,
     pub focus_input: bool,
+    last_query: Option<String>,
+    cached_results: Vec<FuzzyMatchResult<TeleportSearchResult>>,
+    valid_entries: Option<Vec<VisitHistoryEntry>>,
+}
+
+impl PartialEq for TeleportState {
+    fn eq(&self, other: &Self) -> bool {
+        self.query == other.query
+            && self.selected_index == other.selected_index
+            && self.focus_input == other.focus_input
+    }
+}
+
+impl Eq for TeleportState {}
+
+impl TeleportState {
+    pub fn cached_results(&self) -> &[FuzzyMatchResult<TeleportSearchResult>] {
+        &self.cached_results
+    }
 }
 
 impl Default for TeleportState {
@@ -30,6 +48,9 @@ impl Default for TeleportState {
             query: String::new(),
             selected_index: 0,
             focus_input: true,
+            last_query: None,
+            cached_results: Vec::new(),
+            valid_entries: None,
         }
     }
 }
@@ -54,28 +75,19 @@ impl FuzzySearchItem for TeleportSearchResult {
     }
 }
 
-/// Filter and sort visit history based on fuzzy search query.
-/// This uses custom sorting logic based on access count and timestamp.
-pub fn get_search_results(
+fn get_search_results_from_valid(
     query: &str,
-    visit_history: &std::collections::HashMap<PathBuf, VisitHistoryEntry>,
+    valid_entries: &[VisitHistoryEntry],
 ) -> Vec<FuzzyMatchResult<TeleportSearchResult>> {
     // If query is empty, just return all directories sorted by access count
     if query.is_empty() {
-        let mut results: Vec<FuzzyMatchResult<TeleportSearchResult>> = visit_history
+        let mut results: Vec<FuzzyMatchResult<TeleportSearchResult>> = valid_entries
             .iter()
-            .filter_map(|(path, entry)| {
-                // Only include directories that still exist
-                if !path.exists() || !path.is_dir() {
-                    return None;
-                }
-
-                Some(FuzzyMatchResult {
-                    item: TeleportSearchResult {
-                        entry: entry.clone(),
-                    },
-                    score: 0, // Score not relevant for empty query
-                })
+            .map(|entry| FuzzyMatchResult {
+                item: TeleportSearchResult {
+                    entry: entry.clone(),
+                },
+                score: 0, // Score not relevant for empty query
             })
             .collect();
 
@@ -100,17 +112,13 @@ pub fn get_search_results(
     let mut needle_buf = Vec::new();
     let needle = query.to_lowercase();
     let needle_utf32 = Utf32Str::new(&needle, &mut needle_buf);
+    let mut haystack_buf = Vec::new();
 
-    let mut results: Vec<FuzzyMatchResult<TeleportSearchResult>> = visit_history
+    let mut results: Vec<FuzzyMatchResult<TeleportSearchResult>> = valid_entries
         .iter()
-        .filter_map(|(path, entry)| {
-            // Only include directories that still exist
-            if !path.exists() || !path.is_dir() {
-                return None;
-            }
-
-            let path_str = path.to_string_lossy();
-            let mut haystack_buf = Vec::new();
+        .filter_map(|entry| {
+            let path_str = entry.path.to_string_lossy();
+            haystack_buf.clear();
             let haystack_utf32 = Utf32Str::new(&path_str, &mut haystack_buf);
 
             matcher
@@ -137,35 +145,43 @@ pub fn get_search_results(
 
 /// Draw the teleport popup
 pub fn draw(ctx: &egui::Context, app: &mut Kiorg) {
-    let state = if let Some(PopupType::Teleport(ref state)) = app.show_popup {
-        state.clone()
+    let mut state = if let Some(PopupType::Teleport(state)) = app.show_popup.take() {
+        state
     } else {
         return;
     };
 
+    // Validate directory existence once when the popup opens instead of on every frame
+    let valid_entries = state.valid_entries.get_or_insert_with(|| {
+        app.visit_history
+            .iter()
+            .filter(|(path, _)| path.is_dir())
+            .map(|(_, entry)| entry.clone())
+            .collect()
+    });
+
+    if state.last_query.as_deref() != Some(state.query.as_str()) {
+        state.cached_results = get_search_results_from_valid(&state.query, valid_entries);
+        state.last_query = Some(state.query.clone());
+    }
+
     let mut fuzzy_state = FuzzySearchState::new(state.query.clone());
     fuzzy_state.selected_index = state.selected_index;
-
-    // Get search results with custom sorting
-    let results = get_search_results(&fuzzy_state.query, &app.visit_history);
 
     let action = crate::ui::popup::fuzzy_search_popup::draw(
         ctx,
         &POPUP_CONFIG,
         &app.colors,
         &mut fuzzy_state,
-        &results,
+        &state.cached_results,
     );
 
     match action {
         FuzzySearchAction::KeepOpen => {
-            // Update the popup state
-            let new_state = TeleportState {
-                query: fuzzy_state.query,
-                selected_index: fuzzy_state.selected_index,
-                focus_input: false,
-            };
-            app.show_popup = Some(PopupType::Teleport(new_state));
+            state.query = fuzzy_state.query;
+            state.selected_index = fuzzy_state.selected_index;
+            state.focus_input = false;
+            app.show_popup = Some(PopupType::Teleport(state));
         }
         FuzzySearchAction::Close => {
             app.show_popup = None;

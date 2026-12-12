@@ -28,68 +28,62 @@ pub fn draw(app: &mut Kiorg, ui: &mut Ui, width: f32, height: f32) -> Option<Pat
         // Calculate available height for scroll area
         let available_height = crate::ui::clamp_height(height - HEADER_ROW_HEIGHT);
 
-        egui::ScrollArea::vertical()
+        let mut scroll_area = egui::ScrollArea::vertical()
             .id_salt("parent_list_scroll")
             .auto_shrink([false; 2])
-            .max_height(available_height)
-            // TODO: use show_row as an optimization
-            .show(ui, |ui| {
-                // Set the width of the content area
-                let scrollbar_width = 6.0;
-                ui.set_min_width(width - scrollbar_width);
-                ui.set_max_width(width - scrollbar_width);
+            .max_height(available_height);
 
-                // Draw all rows
-                for (i, entry) in parent_entries.iter().enumerate() {
-                    let is_bookmarked = bookmarks.contains(&entry.meta.path);
-                    // Check if this entry is in the clipboard as a cut or copy operation
-                    let (is_in_cut_clipboard, is_in_copy_clipboard) = match &app.clipboard {
-                        Some(crate::app::Clipboard::Cut(paths))
-                            if paths.contains(&entry.meta.path) =>
-                        {
-                            (true, false)
-                        }
-                        Some(crate::app::Clipboard::Copy(paths))
-                            if paths.contains(&entry.meta.path) =>
-                        {
-                            (false, true)
-                        }
-                        _ => (false, false),
-                    };
-                    let response = file_list::draw_parent_entry_row(
-                        ui,
-                        entry,
-                        i == parent_selected_index,
-                        colors,
-                        is_bookmarked,
-                        is_in_cut_clipboard,
-                        is_in_copy_clipboard,
-                    );
-                    if response.clicked() {
-                        path_to_navigate = Some(entry.meta.path.clone());
-                    }
+        // Ensure current directory is visible in parent list
+        if app.scroll_left_panel && !parent_entries.is_empty() {
+            let ui_spacing = ui.spacing().item_spacing.y;
+            let spaced_row_height = ROW_HEIGHT + ui_spacing;
+            let selected_pos = parent_selected_index as f32 * spaced_row_height;
+            let target_offset = (selected_pos - (available_height - ROW_HEIGHT) * 0.5).max(0.0);
+            scroll_area = scroll_area.vertical_scroll_offset(target_offset);
+            app.scroll_left_panel = false;
+        }
 
-                    // Also navigate on double-click
-                    if response.double_clicked() {
-                        path_to_navigate = Some(entry.meta.path.clone());
+        scroll_area.show_rows(ui, ROW_HEIGHT, parent_entries.len(), |ui, row_range| {
+            // Set the width of the content area
+            let scrollbar_width = 6.0;
+            ui.set_min_width(width - scrollbar_width);
+            ui.set_max_width(width - scrollbar_width);
+
+            // Draw only visible rows
+            for i in row_range {
+                let entry = &parent_entries[i];
+                let is_bookmarked = bookmarks.contains(&entry.meta.path);
+                // Check if this entry is in the clipboard as a cut or copy operation
+                let (is_in_cut_clipboard, is_in_copy_clipboard) = match &app.clipboard {
+                    Some(crate::app::Clipboard::Cut(paths)) if paths.contains(&entry.meta.path) => {
+                        (true, false)
                     }
+                    Some(crate::app::Clipboard::Copy(paths))
+                        if paths.contains(&entry.meta.path) =>
+                    {
+                        (false, true)
+                    }
+                    _ => (false, false),
+                };
+                let response = file_list::draw_parent_entry_row(
+                    ui,
+                    entry,
+                    i == parent_selected_index,
+                    colors,
+                    is_bookmarked,
+                    is_in_cut_clipboard,
+                    is_in_copy_clipboard,
+                );
+                if response.clicked() {
+                    path_to_navigate = Some(entry.meta.path.clone());
                 }
 
-                // Ensure current directory is visible in parent list
-                if app.scroll_left_panel && !parent_entries.is_empty() {
-                    let ui_spacing = ui.spacing().item_spacing.y;
-                    let spaced_row_height = ROW_HEIGHT + ui_spacing;
-                    let selected_pos = parent_selected_index as f32 * spaced_row_height;
-                    ui.scroll_to_rect(
-                        egui::Rect::from_min_size(
-                            egui::pos2(0.0, selected_pos),
-                            egui::vec2(width, ROW_HEIGHT),
-                        ),
-                        Some(egui::Align::Center),
-                    );
-                    app.scroll_left_panel = false;
+                // Also navigate on double-click
+                if response.double_clicked() {
+                    path_to_navigate = Some(entry.meta.path.clone());
                 }
-            });
+            }
+        });
     });
 
     path_to_navigate

@@ -30,7 +30,7 @@ fn test_text_file_preview() {
 
     wait_for_condition(|| {
         match harness.state().preview_content.as_ref() {
-            Some(PreviewContent::Text(_)) | Some(PreviewContent::HighlightedCode { .. }) => true, // Text preview loaded
+            Some(PreviewContent::Text(_)) | Some(PreviewContent::HighlightedCode(_)) => true, // Text preview loaded
             _ => {
                 harness.step(); // Continue stepping until the text preview loads
                 false
@@ -46,12 +46,9 @@ fn test_text_file_preview() {
                 "Preview content should contain the text file content"
             );
         }
-        Some(PreviewContent::HighlightedCode {
-            content,
-            language: _,
-        }) => {
+        Some(PreviewContent::HighlightedCode(code)) => {
             assert!(
-                content.contains("This is a test text file content"),
+                code.text().contains("This is a test text file content"),
                 "Preview content should contain the text file content"
             );
         }

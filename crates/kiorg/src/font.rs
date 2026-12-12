@@ -1,6 +1,5 @@
 // Take from https://github.com/emilk/egui/discussions/1344#discussioncomment-11919481
 
-use std::collections::HashMap;
 use std::fs::read;
 use std::sync::Arc;
 
@@ -9,14 +8,15 @@ use egui::{FontData, FontDefinitions};
 use font_kit::{
     family_name::FamilyName, handle::Handle, properties::Properties, source::SystemSource,
 };
+use rayon::prelude::*;
 use tracing::debug;
 
 /// Attempt to load a system font by any of the given `family_names`, returning the first match.
-fn load_font_family(family_names: &[&str]) -> Option<Vec<u8>> {
-    let system_source = SystemSource::new();
+fn load_font_family(system_source: &SystemSource, family_names: &[&str]) -> Option<Vec<u8>> {
+    let props = Properties::new();
     for &name in family_names {
-        let font_handle = system_source
-            .select_best_match(&[FamilyName::Title(name.to_string())], &Properties::new());
+        let font_handle =
+            system_source.select_best_match(&[FamilyName::Title(name.to_string())], &props);
         match font_handle {
             Ok(h) => match &h {
                 Handle::Memory { bytes, .. } => {
@@ -38,51 +38,57 @@ fn load_font_family(family_names: &[&str]) -> Option<Vec<u8>> {
 
 fn load_system_fonts(mut fonts: FontDefinitions) -> FontDefinitions {
     debug!("Attempting to load system fonts");
-    let mut fontdb = HashMap::new();
+    let font_specs: &[(&str, &[&str])] = &[
+        // load system font to render non-breaking spaces
+        #[cfg(target_os = "macos")]
+        ("system", &["Lucida Grande"]),
+        (
+            "simplified_chinese",
+            &[
+                "Heiti SC",
+                "Songti SC",
+                "Noto Sans CJK SC", // Good coverage for Simplified Chinese
+                "Noto Sans SC",
+                "WenQuanYi Zen Hei", // Includes both Simplified and Traditional Chinese.
+                "SimSun",
+                "PingFang SC",
+                "Source Han Sans CN",
+            ],
+        ),
+        ("traditional_chinese", &["Source Han Sans HK"]),
+        (
+            "japanese",
+            &[
+                "Noto Sans JP",
+                "Noto Sans CJK JP",
+                "Source Han Sans JP",
+                "MS Gothic",
+            ],
+        ),
+        ("korean", &["Source Han Sans KR"]),
+        ("taiwanese", &["Source Han Sans TW"]),
+        (
+            "arabic_fonts",
+            &[
+                "Noto Sans Arabic",
+                "Amiri",
+                "Lateef",
+                "Al Tarikh",
+                "Segoe UI",
+            ],
+        ),
+    ];
 
-    // load system front to render non-breaking spaces
-    #[cfg(target_os = "macos")]
-    fontdb.insert("system", vec!["Lucida Grande"]);
+    let loaded: Vec<(&str, Option<Vec<u8>>)> = font_specs
+        .par_iter()
+        .map(|&(region, font_names)| {
+            let system_source = SystemSource::new();
+            (region, load_font_family(&system_source, font_names))
+        })
+        .collect();
 
-    fontdb.insert(
-        "simplified_chinese",
-        vec![
-            "Heiti SC",
-            "Songti SC",
-            "Noto Sans CJK SC", // Good coverage for Simplified Chinese
-            "Noto Sans SC",
-            "WenQuanYi Zen Hei", // INcludes both Simplified and Traditional Chinese.
-            "SimSun",
-            "Noto Sans SC",
-            "PingFang SC",
-            "Source Han Sans CN",
-        ],
-    );
-    fontdb.insert("traditional_chinese", vec!["Source Han Sans HK"]);
-    fontdb.insert(
-        "japanese",
-        vec![
-            "Noto Sans JP",
-            "Noto Sans CJK JP",
-            "Source Han Sans JP",
-            "MS Gothic",
-        ],
-    );
-    fontdb.insert("korean", vec!["Source Han Sans KR"]);
-    fontdb.insert("taiwanese", vec!["Source Han Sans TW"]);
-    fontdb.insert(
-        "arabic_fonts",
-        vec![
-            "Noto Sans Arabic",
-            "Amiri",
-            "Lateef",
-            "Al Tarikh",
-            "Segoe UI",
-        ],
-    );
-
-    for (region, font_names) in fontdb {
-        if let Some(font_data) = load_font_family(&font_names) {
+    for ((region, font_data), &(_, font_names)) in loaded.into_iter().zip(font_specs.iter()) {
+        if let Some(font_data) = font_data {
             debug!("Inserting font {region}");
             fonts
                 .font_data
