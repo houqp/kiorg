@@ -632,7 +632,6 @@ impl Kiorg {
             return;
         }
         tab.update_selection(index);
-        self.ensure_selected_visible = true;
         self.selection_changed = true;
     }
 

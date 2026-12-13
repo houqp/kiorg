@@ -2,6 +2,7 @@
 mod ui_test_helpers;
 
 use egui::Key;
+use egui_kittest::kittest::Queryable;
 use tempfile::tempdir;
 use ui_test_helpers::{TestHarnessBuilder, create_test_files};
 
@@ -45,6 +46,59 @@ fn walk_down_and_settle(
 
 fn selected_index(harness: &mut ui_test_helpers::TestHarness) -> usize {
     harness.state().tab_manager.current_tab_ref().selected_index
+}
+
+fn create_directories(parent: &tempfile::TempDir) {
+    for i in 0..TOTAL_ENTRIES {
+        std::fs::create_dir(parent.path().join(format!("dir_{i:03}"))).unwrap();
+    }
+}
+
+#[test]
+fn test_return_to_parent_reveals_selected_directory() {
+    let parent = tempdir().unwrap();
+    create_directories(&parent);
+    let child = parent.path().join("dir_039");
+    let mut harness = TestHarnessBuilder::new().with_temp_dir(&parent).build();
+    harness.state_mut().navigate_to_dir(child);
+    harness.step();
+    harness
+        .state_mut()
+        .navigate_to_dir(parent.path().to_path_buf());
+    harness.step();
+    let snap = settle(&mut harness);
+    assert_eq!(selected_index(&mut harness), TOTAL_ENTRIES - 1);
+    assert!((snap.offset_y + snap.viewport_height - snap.content_height).abs() < 0.5);
+}
+
+#[test]
+fn test_click_near_bottom_keeps_row_under_pointer() {
+    let parent = tempdir().unwrap();
+    create_directories(&parent);
+    let mut harness = TestHarnessBuilder::new().with_temp_dir(&parent).build();
+    harness.get_by_label_contains("dir_031").click();
+    harness.step();
+    let snap = settle(&mut harness);
+    assert_eq!(selected_index(&mut harness), 31);
+    assert_eq!(snap.offset_y, 0.0);
+}
+
+#[test]
+fn test_shrinking_viewport_preserves_keyboard_context() {
+    let parent = tempdir().unwrap();
+    create_directories(&parent);
+    let mut harness = TestHarnessBuilder::new().with_temp_dir(&parent).build();
+    let before = walk_down_and_settle(&mut harness, 20);
+    assert_eq!(before.offset_y, 0.0);
+    harness.set_size(egui::vec2(800.0, 400.0));
+    harness.step();
+    let snap = settle(&mut harness);
+    // Row 20 and three context rows: 24 rows with 23 gaps.
+    let bottom = 24.0 * 20.0 + 23.0 * 2.0;
+    assert!(
+        (snap.offset_y + snap.viewport_height - bottom).abs() < 0.5,
+        "{snap:?}"
+    );
 }
 
 /// With the default scrolloff (3), the view only pins to the end of the list
