@@ -9,6 +9,7 @@ use tempfile::tempdir;
 use ui_test_helpers::{
     TestHarness, create_harness, create_test_epub, create_test_image,
     create_test_pdf_with_page_sizes, shift_modifiers, wait_for_condition,
+    wait_for_condition_with_timeout,
 };
 
 /// Test that the image preview popup can be opened with the Shift+K shortcut
@@ -203,10 +204,15 @@ fn test_pdf_preview_zoom_preserved_across_pages() {
     let mut harness = create_harness(&temp_dir);
     harness.key_press_modifiers(shift_modifiers(), Key::K);
 
-    let opened = wait_for_condition(|| {
-        harness.step();
-        displayed_pdf_zoom(&harness).is_some()
-    });
+    // The page is rendered on a background thread, and the default one second budget is close to
+    // a full render even on an idle machine, so a loaded one shows the popup still loading.
+    let opened = wait_for_condition_with_timeout(
+        || {
+            harness.step();
+            displayed_pdf_zoom(&harness).is_some()
+        },
+        std::time::Duration::from_secs(10),
+    );
     assert!(
         opened,
         "PDF popup should paint the first page, popup={:?}",
