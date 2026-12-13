@@ -91,6 +91,14 @@ impl Toasts {
         self.toasts.len()
     }
 
+    /// Text of each toast, oldest first.
+    pub fn captions(&self) -> Vec<String> {
+        self.toasts
+            .iter()
+            .map(|toast| toast.caption.text().to_string())
+            .collect()
+    }
+
     /// Returns `true` if there are no toast items.
     pub fn is_empty(&self) -> bool {
         self.toasts.is_empty()
