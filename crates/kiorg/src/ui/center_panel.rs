@@ -129,7 +129,7 @@ pub fn handle_clipboard_operations(
 /// Returns the scroll offset that keeps `scrolloff` context rows visible on
 /// both sides of the selected row, vim `'scrolloff'` style.
 ///
-/// The selection must stay inside a band of offsets: at most `scrolloff`
+/// The selection must stay inside a band of offsets: at least `scrolloff`
 /// rows may sit above it, and the viewport must show at least `scrolloff`
 /// rows beneath it. Clamping the current offset into that band (and then
 /// into `[0, max_offset]`) degrades gracefully at the list boundaries —
@@ -151,7 +151,7 @@ fn scrolloff_target(
         return 0.0;
     }
 
-    // Offset upper bound: at most `scrolloff` rows above the selection.
+    // Offset upper bound: at least `scrolloff` rows above the selection.
     // Offset lower bound: at least `scrolloff` rows below the selection.
     let top_bound = filtered_index.saturating_sub(scrolloff) as f32 * spaced_row_height;
     let bottom_bound = (((filtered_index + 1 + scrolloff) as f32 * spaced_row_height)
@@ -164,36 +164,10 @@ fn scrolloff_target(
     } else {
         // The scrolloff band is taller than the viewport: keep the selected
         // row centered, which is how vim degrades a huge `'scrolloff'`.
-        filtered_index as f32 * spaced_row_height - (viewport_height - spaced_row_height) / 2.0
+        let row_height = spaced_row_height - spacing_y;
+        filtered_index as f32 * spaced_row_height - (viewport_height - row_height) / 2.0
     };
     target.clamp(0.0, max_offset)
-}
-
-fn scroll_by_filtered_index(
-    scroll_area: egui::ScrollArea,
-    filtered_index: usize,
-    snapshot: Option<ScrollSnapshot>,
-    spaced_row_height: f32,
-    spacing_y: f32,
-    total_rows: usize,
-    scrolloff: usize,
-) -> egui::ScrollArea {
-    // The snapshot lags one frame behind, which is fine: the band clamp only
-    // nudges the offset, and the next frame keeps converging into the band.
-    let Some(snapshot) = snapshot else {
-        return scroll_area;
-    };
-
-    let target = scrolloff_target(
-        snapshot.offset_y,
-        filtered_index,
-        spaced_row_height,
-        spacing_y,
-        snapshot.viewport_height,
-        total_rows,
-        scrolloff,
-    );
-    scroll_area.vertical_scroll_offset(target)
 }
 
 /// Enum to represent actions triggered by the context menu.
@@ -363,27 +337,21 @@ pub fn draw(app: &mut Kiorg, ui: &mut Ui, width: f32, height: f32) {
                 let ui_spacing = ui.spacing().item_spacing.y;
                 let spaced_row_height = ROW_HEIGHT + ui_spacing;
 
-                if app.ensure_selected_visible {
-                    if let Some(selected_entry) = tab_ref.selected_entry() {
-                        // Find the position of the selected entry in the filtered list
-                        if let Some(filtered_index) =
-                            filtered_indices.iter().position(|&original_index| {
-                                tab_ref.entries[original_index].meta.path
-                                    == selected_entry.meta.path
-                            })
-                        {
-                            scroll_area = scroll_by_filtered_index(
-                                scroll_area,
-                                filtered_index,
-                                app.scroll_state,
-                                spaced_row_height,
-                                ui_spacing,
-                                total_rows,
-                                app.config.scrolloff(),
-                            );
-                        }
-                    }
-                    app.ensure_selected_visible = false;
+                if app.ensure_selected_visible
+                    && let Some(snapshot) = app.scroll_state
+                    && let Some(index) = filtered_indices
+                        .iter()
+                        .position(|&i| i == tab_ref.selected_index)
+                {
+                    scroll_area = scroll_area.vertical_scroll_offset(scrolloff_target(
+                        snapshot.offset_y,
+                        index,
+                        spaced_row_height,
+                        ui_spacing,
+                        snapshot.viewport_height,
+                        total_rows,
+                        app.config.scrolloff(),
+                    ));
                 }
 
                 let current_dragged_file = app.get_dragged_file().map(|p| p.to_path_buf());
@@ -579,13 +547,19 @@ pub fn draw(app: &mut Kiorg, ui: &mut Ui, width: f32, height: f32) {
                         } // End row loop
                     }); // End show_rows
 
-                // Remember this frame's scroll geometry so the next frame can
-                // keep the configured scrolloff context rows around the
-                // selection (see `scrolloff_target`).
+                // Retry with measured geometry after directory changes or resizes.
+                let viewport_height = scroll_out.inner_rect.height();
+                if let Some(previous) = app.scroll_state {
+                    app.ensure_selected_visible =
+                        (previous.viewport_height - viewport_height).abs() > f32::EPSILON;
+                }
+                if app.ensure_selected_visible {
+                    ui.ctx().request_repaint();
+                }
                 app.scroll_state = Some(ScrollSnapshot {
                     offset_y: scroll_out.state.offset.y,
                     content_height: scroll_out.content_size.y,
-                    viewport_height: scroll_out.inner_rect.height(),
+                    viewport_height,
                 });
             })
             .response; // End inner ui.vertical and get its response
@@ -813,7 +787,7 @@ mod tests {
     fn test_scrolloff_centers_selection_when_band_does_not_fit() {
         // Viewport (100pt, ~4 rows) smaller than the scrolloff band
         // (2 * 3 + 1 = 7 rows): keep the selected row centered.
-        assert_eq!(scrolloff(400.0, 20, 100.0, 3), 421.5);
+        assert_eq!(scrolloff(400.0, 20, 100.0, 3), 420.0);
         // The centering target is still clamped to the list boundaries.
         assert_eq!(scrolloff(400.0, 0, 100.0, 3), 0.0);
         assert_eq!(scrolloff(400.0, 39, 100.0, 3), 817.0);
