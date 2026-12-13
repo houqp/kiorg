@@ -11,52 +11,119 @@ pub use super::bindgen::*;
 const LIBPDFIUM_DYLIB: &[u8] = include_bytes!(env!("PDFIUM_DYNLIB_PATH"));
 static LIBPDFIUM_LIB: OnceLock<Library> = OnceLock::new();
 
-#[cfg(target_os = "windows")]
-static LIBPDFIUM_DYLIB_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
-
-pub fn cleanup_cache() {
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(path) = LIBPDFIUM_DYLIB_PATH.get() {
-            let _ = fs::remove_file(path);
-        }
-    }
+fn libpdfium() -> &'static Library {
+    LIBPDFIUM_LIB.get_or_init(|| {
+        let path = write_private_library();
+        let library = unsafe { Library::new(&path) }.unwrap_or_else(|err| {
+            let _ = fs::remove_file(&path);
+            panic!(
+                "failed to load dynamic libpdfium from {}: {err:?}",
+                path.display()
+            )
+        });
+        // The load keeps the bytes. Drop the directory entry so another
+        // process never opens this copy. A mapped Windows DLL cannot be
+        // unlinked until this process exits, so mark it delete-on-close.
+        #[cfg(windows)]
+        mark_delete_on_close(&path);
+        #[cfg(not(windows))]
+        let _ = fs::remove_file(&path);
+        library
+    })
 }
 
-fn libpdfium() -> &'static Library {
-    LIBPDFIUM_LIB.get_or_init(|| unsafe {
-        #[cfg(target_os = "windows")]
-        {
-            let path = LIBPDFIUM_DYLIB_PATH
-                .get_or_init(|| std::env::temp_dir().join("kiorg-libpdfium.dll"));
-            // Always try to overwrite the file to ensure we have the latest embedded version.
-            // If it's locked by another process, we ignore the error and try to load whatever is there.
-            let _ = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&path)
-                .and_then(|mut file| file.write_all(LIBPDFIUM_DYLIB));
+fn write_private_library() -> std::path::PathBuf {
+    use std::hash::{BuildHasher, RandomState};
 
-            Library::new(path).expect("failed to load dynamic libpdfium")
+    let ext = if cfg!(windows) {
+        "dll"
+    } else if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    };
+    let dir = std::env::temp_dir();
+    // Unpredictable name so another user of a shared temp directory cannot
+    // reserve every candidate. Mode 0600 keeps a group-writable umask from
+    // leaving the library writable before it is loaded.
+    for _ in 0..128 {
+        let token = RandomState::new().hash_one(0u8);
+        let path = dir.join(format!("kiorg-libpdfium-{token:016x}.{ext}"));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            use tempfile::Builder;
-            let mut file = Builder::new()
-                .prefix("libpdfium")
-                .tempfile()
-                .expect("failed to create temp file");
-            file.write_all(LIBPDFIUM_DYLIB)
-                .expect("failed to write to temp file");
-            let path = file.into_temp_path(); // close file
-            let lib = Library::new(&*path).expect("failed to load dynamic libpdfium");
-            // On Unix, we can safely delete the file immediately after it's loaded into memory.
+        let mut file = match options.open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => panic!("failed to create libpdfium at {}: {err}", path.display()),
+        };
+        if let Err(err) = file.write_all(LIBPDFIUM_DYLIB) {
+            drop(file);
             let _ = fs::remove_file(&path);
-            lib
+            panic!("failed to write libpdfium at {}: {err}", path.display());
         }
-    })
+        // Close the write handle before LoadLibrary / dlopen.
+        drop(file);
+        return path;
+    }
+    panic!("failed to create a private libpdfium temp file");
+}
+
+/// POSIX-delete the loaded DLL. The name disappears when this handle closes.
+/// The loader's handle keeps the mapping until process exit.
+#[cfg(windows)]
+fn mark_delete_on_close(path: &std::path::Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_DISPOSITION_INFO_EX: i32 = 21;
+    const FILE_DISPOSITION_FLAG_DELETE: u32 = 1;
+    const FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: u32 = 2;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetFileInformationByHandle(
+            hfile: *mut std::ffi::c_void,
+            file_information_class: i32,
+            file_information: *const std::ffi::c_void,
+            buffer_size: u32,
+        ) -> i32;
+    }
+
+    let Ok(file) = fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    else {
+        let _ = fs::remove_file(path);
+        return;
+    };
+
+    #[repr(C)]
+    struct FileDispositionInfoEx {
+        flags: u32,
+    }
+    let info = FileDispositionInfoEx {
+        flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FILE_DISPOSITION_INFO_EX,
+            &info as *const FileDispositionInfoEx as *const std::ffi::c_void,
+            std::mem::size_of_val(&info) as u32,
+        )
+    };
+    drop(file);
+    if ok == 0 {
+        let _ = fs::remove_file(path);
+    }
 }
 
 #[inline]

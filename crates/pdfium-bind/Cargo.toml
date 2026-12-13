@@ -1,6 +1,6 @@
 [package]
 name = "pdfium-bind"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.88"
 authors = ["houqp"]
@@ -14,7 +14,6 @@ categories = ["external-ffi-bindings", "rendering"]
 [dependencies]
 link-cplusplus = "1"
 libloading = { version = "0", optional = true }
-tempfile = { version = "3", optional = true }
 
 [build-dependencies]
 bindgen = "0.73"
@@ -28,7 +27,7 @@ tempfile = "3"
 
 [features]
 static = []
-libloading = ["dep:libloading", "dep:tempfile"]
+libloading = ["dep:libloading"]
 
 [package.metadata.docs.rs]
 features = ["libloading"]

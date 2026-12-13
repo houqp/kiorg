@@ -1141,8 +1141,6 @@ impl Kiorg {
                 .error(format!("Failed to save application state: {e}"));
         }
 
-        pdfium_bind::cleanup_cache();
-
         #[cfg(any(test, feature = "testing"))]
         crate::utils::preview_cache::purge_cache_dir();
     }
