@@ -238,27 +238,45 @@ impl Tab {
         })
     }
 
+    fn range_selected_indices(&self) -> Option<impl Iterator<Item = usize> + '_> {
+        let (start, end) = self.get_range_selection_range()?;
+        let entries_len = self.entries.len();
+        Some(
+            self.cached_filtered_entries
+                .iter()
+                .copied()
+                .filter(move |&i| (start..=end).contains(&i) && i < entries_len),
+        )
+    }
+
     /// Get all entries that are currently selected via range selection
     #[must_use]
-    pub fn get_range_selected_entries(&self) -> Option<&[DirEntry]> {
-        self.get_range_selection_range()
-            .map(|(start, end)| &self.entries[start..=end])
+    pub fn get_range_selected_entries(&self) -> Option<Vec<&DirEntry>> {
+        self.range_selected_indices()
+            .map(|indices| indices.map(|i| &self.entries[i]).collect())
     }
 
     /// Apply the current range selection to marked entries
     pub fn apply_range_selection_to_marked(&mut self) {
-        if let Some((start, end)) = self.get_range_selection_range() {
-            // Clear existing marked entries
-            self.marked_entries.clear();
+        let Some(paths) = self.range_selected_indices().map(|indices| {
+            indices
+                .map(|i| self.entries[i].meta.path.clone())
+                .collect::<Vec<_>>()
+        }) else {
+            return;
+        };
+        self.marked_entries.clear();
+        self.marked_entries.extend(paths);
+    }
 
-            // Add all entries in the visual selection range to marked entries
-            for i in start..=end {
-                if i < self.entries.len() {
-                    self.marked_entries
-                        .insert(self.entries[i].meta.path.clone());
-                }
-            }
+    /// Commit an active range selection into marked entries, exit range mode, and return the paths
+    pub fn finish_range_selection(&mut self) -> Option<Vec<PathBuf>> {
+        if !self.is_range_selection_active() {
+            return None;
         }
+        self.apply_range_selection_to_marked();
+        self.range_selection_start = None;
+        Some(self.marked_entries.iter().cloned().collect())
     }
 
     // Get the index of an entry by its path using the reverse index
