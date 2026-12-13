@@ -163,33 +163,15 @@ pub fn prefix_dir_name(name: &str) -> String {
 /// Update the preview cache based on the selected file
 pub fn update_selected_cache(app: &mut Kiorg, ctx: &egui::Context) {
     let tab = app.tab_manager.current_tab_ref();
-    let selected_path = tab
-        .entries
-        .get(tab.selected_index)
-        .map(|e| e.meta.path.clone());
-
-    // Check if the selected file is the same as the cached one in app
-    if selected_path.as_ref() == app.cached_preview_path.as_ref() {
-        return; // Cache hit, no need to update
-    }
-
-    // Cache miss, update the preview content in app
-    let maybe_entry = selected_path.as_ref().and_then(|p| {
-        tab.entries
-            .iter()
-            .find(|entry| &entry.meta.path == p)
-            .cloned() // Clone the entry data if found
-    });
-    app.cached_preview_path = selected_path; // Update the cached path in app regardless
-
-    let entry = match maybe_entry {
-        Some(entry) => entry,
-        None => {
-            app.preview_content = None; // No content to display
-            app.cached_preview_path = None; // Clear cache in app if no file is selected
-            return;
-        } // No entry selected, clear the preview content
+    let Some(entry) = tab.selected_entry() else {
+        app.preview_content = None;
+        app.cached_preview_path = None;
+        return;
     };
+    if app.cached_preview_path.as_ref() == Some(&entry.meta.path) {
+        return;
+    }
+    app.cached_preview_path = Some(entry.meta.path.clone());
 
     // do not cache directory list preview
     if entry.is_dir {
@@ -201,18 +183,27 @@ pub fn update_selected_cache(app: &mut Kiorg, ctx: &egui::Context) {
 
     let cache_key = preview_cache::calculate_cache_key(&entry.meta);
     if let Some(cached) = preview_cache::load_preview(&cache_key) {
-        match cached.try_into_preview_content(ctx) {
-            Ok(content) => {
-                app.preview_content = Some(content);
-                return;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to load cached preview for {:?}: {}",
-                    entry.meta.path,
-                    e
-                );
-                preview_cache::delete_preview(&cache_key);
+        let is_undersized_image = matches!(
+            &cached,
+            crate::models::preview_content::CachedPreviewContent::Image(img_meta)
+                if img_meta.is_undersized_for_width(app.calculate_right_panel_width(ctx))
+        );
+        if is_undersized_image {
+            preview_cache::delete_preview(&cache_key);
+        } else {
+            match cached.try_into_preview_content(ctx) {
+                Ok(content) => {
+                    app.preview_content = Some(content);
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to load cached preview for {:?}: {}",
+                        entry.meta.path,
+                        e
+                    );
+                    preview_cache::delete_preview(&cache_key);
+                }
             }
         }
     }
@@ -292,7 +283,8 @@ pub fn update_selected_cache(app: &mut Kiorg, ctx: &egui::Context) {
                 app.preview_content = Some(PreviewContent::text("Empty file".to_string()));
                 return;
             }
-            text::load_async(app, entry.meta.clone(), size);
+            let font_size = ctx.global_style().text_styles[&egui::TextStyle::Monospace].size;
+            text::load_async(app, entry.meta.clone(), size, font_size);
         }
     }
 }

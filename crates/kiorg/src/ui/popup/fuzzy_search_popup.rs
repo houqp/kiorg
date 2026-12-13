@@ -56,15 +56,18 @@ impl FuzzySearchState {
     }
 
     /// Update the state when the query changes, resetting selection if needed.
-    pub fn update_query(&mut self) {
-        if self.query != self.last_query {
-            self.selected_index = 0;
-            self.last_query = self.query.clone();
+    pub fn update_query(&mut self) -> bool {
+        if self.query == self.last_query {
+            return false;
         }
+        self.selected_index = 0;
+        self.last_query.clone_from(&self.query);
+        true
     }
 }
 
 /// Result of fuzzy matching with score.
+#[derive(Debug)]
 pub struct FuzzyMatchResult<T> {
     pub item: T,
     pub score: u16,
@@ -89,12 +92,13 @@ pub fn fuzzy_filter<T: FuzzySearchItem>(query: &str, items: &[T]) -> Vec<FuzzyMa
     let mut needle_buf = Vec::new();
     let needle = query.to_lowercase();
     let needle_utf32 = Utf32Str::new(&needle, &mut needle_buf);
+    let mut haystack_buf = Vec::new();
 
     let mut results: Vec<FuzzyMatchResult<T>> = items
         .iter()
         .filter_map(|item| {
             let search_text = item.search_text();
-            let mut haystack_buf = Vec::new();
+            haystack_buf.clear();
             let haystack_utf32 = Utf32Str::new(&search_text, &mut haystack_buf);
             matcher
                 .fuzzy_match(haystack_utf32, needle_utf32)

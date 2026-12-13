@@ -101,9 +101,9 @@ pub fn read_zip_entries(entry: DirEntryMeta) -> Result<Vec<ZipEntry>, String> {
         _ => a.name.cmp(&b.name),
     });
 
-    // Spawn background task to save cache
+    // Queue cache save on shared background worker
     let cached = CachedPreviewContent::Zip(entries.clone());
-    std::thread::spawn(move || {
+    preview_cache::save_preview_async(move || {
         let cache_key = preview_cache::calculate_cache_key(&entry);
         if let Err(e) = preview_cache::save_preview(&cache_key, &cached) {
             tracing::warn!("Failed to save zip preview cache: {}", e);

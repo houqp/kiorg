@@ -438,7 +438,7 @@ fn extract_video_thumbnail(
     let texture_id = format!("video_thumbnail_{}", path.display());
     let texture = ctx.load_texture(texture_id, color_image, egui::TextureOptions::default());
 
-    // Spawn background task to encode and save cache
+    // Queue cache encode & save on shared background worker
     let title_clone = path
         .file_name()
         .unwrap_or_default()
@@ -446,11 +446,10 @@ fn extract_video_thumbnail(
         .to_string();
     let ffmpeg_meta_clone = ffmpeg_meta.clone();
     let img_dyn = image::DynamicImage::ImageRgb8(img);
-    let img_clone = img_dyn.clone();
 
-    std::thread::spawn(move || {
+    preview_cache::save_preview_async(move || {
         let mut png_bytes = Vec::new();
-        if img_clone
+        if img_dyn
             .write_to(
                 &mut std::io::Cursor::new(&mut png_bytes),
                 image::ImageFormat::Png,
