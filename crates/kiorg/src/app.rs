@@ -638,12 +638,12 @@ impl Kiorg {
     pub fn delete_selected_entry(&mut self) {
         let tab = self.tab_manager.current_tab_mut();
 
-        if tab.is_range_selection_active() {
-            tab.apply_range_selection_to_marked();
-            tab.range_selection_start = None;
-        }
-
-        let entries_to_delete = if !tab.marked_entries.is_empty() {
+        let entries_to_delete = if let Some(paths) = tab.finish_range_selection() {
+            if paths.is_empty() {
+                return;
+            }
+            paths
+        } else if !tab.marked_entries.is_empty() {
             // Use marked entries for bulk deletion
             tab.marked_entries.iter().cloned().collect()
         } else if let Some(entry) = tab.selected_entry() {
@@ -723,10 +723,12 @@ impl Kiorg {
     fn prepare_clipboard_operation(&mut self) -> Vec<PathBuf> {
         let tab = self.tab_manager.current_tab_mut();
 
-        // copy/cut exits range selection mode if active
-        if tab.is_range_selection_active() {
-            tab.apply_range_selection_to_marked();
-            tab.range_selection_start = None;
+        // copy/cut exits range selection mode if active and treats the filtered range as authoritative
+        if let Some(paths) = tab.finish_range_selection() {
+            if paths.is_empty() {
+                self.clipboard = None;
+            }
+            return paths;
         }
 
         // Check if we're operating on a single unmarked file while other files are marked
