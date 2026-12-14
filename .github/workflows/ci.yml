@@ -16,7 +16,7 @@ jobs:
     name: Format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -28,9 +28,9 @@ jobs:
 
   clippy:
     name: Clippy
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -52,7 +52,7 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v5
 
     - name: compare git tag with cargo metadata (Unix)
       if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && runner.os != 'Windows'
@@ -125,7 +125,7 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v5
 
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable
@@ -143,7 +143,7 @@ jobs:
         zip -r ../../kiorg-${{ matrix.arch }}-linux.zip kiorg
 
     - name: Upload artifacts
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: kiorg-${{ github.event.pull_request.head.sha || github.sha }}-${{ matrix.arch }}-linux.zip
         path: kiorg-${{ matrix.arch }}-linux.zip
@@ -164,7 +164,7 @@ jobs:
     needs: test
     runs-on: macos-15
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v5
 
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable
@@ -202,21 +202,21 @@ jobs:
         tar -czf ../../../../../Kiorg-aarch64.app.bundle.tar.gz Kiorg.app
 
     - name: Upload DMG artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: Kiorg-${{ github.event.pull_request.head.sha || github.sha }}-aarch64.dmg
         path: Kiorg-aarch64.dmg
         if-no-files-found: error
 
     - name: Upload App bundle artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: Kiorg-${{ github.event.pull_request.head.sha || github.sha }}-app.bundle.tar.gz
         path: Kiorg-aarch64.app.bundle.tar.gz
         if-no-files-found: error
 
     - name: Upload macOS CLI binary
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: kiorg-${{ github.event.pull_request.head.sha || github.sha }}-aarch64-macos.zip
         path: kiorg-aarch64-macos.zip
@@ -257,7 +257,7 @@ jobs:
     needs: test
     runs-on: windows-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v5
 
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable
@@ -272,7 +272,7 @@ jobs:
         Compress-Archive -Path kiorg.exe -DestinationPath ..\..\kiorg-x86_64-windows.zip
 
     - name: Upload artifacts
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: kiorg-${{ github.event.pull_request.head.sha || github.sha }}-x86_64-windows.zip
         path: kiorg-x86_64-windows.zip

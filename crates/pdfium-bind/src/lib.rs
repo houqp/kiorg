@@ -27,12 +27,6 @@ fn pdfium_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Cleanup old cached PDFium library files from the cache directory.
-pub fn cleanup_cache() {
-    #[cfg(feature = "libloading")]
-    ffi::cleanup_cache();
-}
-
 // Helper function to convert FPDF_WSTR (u8 byte slice representing UTF-16LE) to Rust String
 fn fpdf_wstr_to_string(fpdf_wstr_bytes: *mut u8, len_bytes: usize) -> Option<String> {
     if fpdf_wstr_bytes.is_null() || len_bytes == 0 {

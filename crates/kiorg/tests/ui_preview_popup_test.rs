@@ -85,15 +85,21 @@ fn test_pdf_preview_popup_error_handling() {
         "PDF viewer popup should be opened to display the error"
     );
 
-    let success = wait_for_condition(|| {
-        harness.step();
-        // Verify the error message is displayed in the preview content
-        if let Some(PreviewContent::Text(text)) = harness.state().preview_content.as_ref() {
-            text.contains("File not in PDF format or corrupted")
-        } else {
-            false
-        }
-    });
+    // Invalid PDFs fail on a background thread. The default one second budget can
+    // expire before that result is applied, so keep the same three second floor
+    // used by the other PDF preview loads.
+    let success = wait_for_condition_with_timeout(
+        || {
+            harness.step();
+            // Verify the error message is displayed in the preview content
+            if let Some(PreviewContent::Text(text)) = harness.state().preview_content.as_ref() {
+                text.contains("File not in PDF format or corrupted")
+            } else {
+                false
+            }
+        },
+        std::time::Duration::from_secs(3),
+    );
     if !success {
         panic!(
             "Preview content should be Text with error message, but got: {:?}",

@@ -14,6 +14,10 @@ categories = ["filesystem", "gui", "command-line-utilities"]
 debug = []
 testing = []
 snapshot = ["egui_kittest/snapshot", "egui_kittest/wgpu"]
+# Loaded by `cargo clippy --all-features`. Skips the fontconfig pkg-config
+# probe so the Linux lint job does not need libfontconfig1-dev. Release and
+# test builds leave this off and link libfontconfig.
+fontconfig-dlopen = ["font-kit/source-fontconfig-dlopen"]
 
 [lib]
 name = "kiorg"
