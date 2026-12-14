@@ -141,12 +141,18 @@ pub struct AppState {
 }
 
 /// Scroll area geometry captured from the previous frame, used to keep the
-/// configured scrolloff context rows around the keyboard selection.
+/// configured scrolloff context rows around the keyboard selection and to
+/// align the end of the file list with the bottom of the viewport.
 #[derive(Clone, Copy, Debug)]
 pub struct ScrollSnapshot {
     pub offset_y: f32,
     pub content_height: f32,
     pub viewport_height: f32,
+    /// Whether the offset grew since the previous snapshot, i.e. the user was
+    /// scrolling toward the end of the list. The end snap only arms while
+    /// scrolling toward the end so upward scrolling near the bottom is never
+    /// pulled back.
+    pub moved_toward_end: bool,
 }
 
 pub struct Kiorg {
