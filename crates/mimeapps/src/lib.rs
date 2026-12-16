@@ -9,7 +9,9 @@
 /// Information about an application that can open a file.
 #[derive(Clone, Debug)]
 pub struct AppInfo {
-    /// The absolute path to the application executable or bundle.
+    /// The launch target: the desktop entry `Exec=` value on Linux
+    /// (arguments and field codes included, e.g. `"zathura %U"`), or the
+    /// application bundle path on macOS.
     pub path: String,
     /// The user-visible name of the application.
     pub name: String,
