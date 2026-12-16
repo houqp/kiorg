@@ -448,33 +448,78 @@ pub fn get_apps_for_file_linux(path: &Path) -> Vec<AppInfo> {
     let mut seen = HashSet::new();
     // Data directories already scanned for desktop files.
     let mut scanned_dirs = HashSet::new();
+    // Data directory whose desktop files still need to be scanned; the scan
+    // is deferred until every mimeapps.list inside it has been parsed.
+    let mut pending_scan: Option<PathBuf> = None;
 
     for mimeapps_path in get_mimeapps_paths() {
+        let scan_group = mimeapps_path
+            .parent()
+            .filter(|dir| is_data_directory(dir))
+            .map(Path::to_path_buf);
+
+        // Scan a data directory only after every mimeapps.list file inside
+        // it (the desktop-specific and generic variants) has been parsed:
+        // the scan blacklists the directory's desktop files, and that
+        // blacklist must not block associations declared by a sibling
+        // mimeapps.list in the same directory.
+        if pending_scan.as_ref() != scan_group.as_ref() {
+            scan_data_dir(
+                pending_scan.take(),
+                &mimetype,
+                &mut blacklist,
+                &mut scanned_dirs,
+                &mut seen,
+                &mut results,
+            );
+            pending_scan = scan_group;
+        }
+
         // Every mimeapps.list in the search order contributes defaults,
-        // additions and removals; the file's own removals only apply to
-        // lower-precedence files.
+        // additions and removals; a file's own removals also suppress its
+        // own candidates, matching the same-file semantics the default
+        // resolver enforces.
         let (defaults, mut added, removed) = parse_mimeapps_file(&mimeapps_path, &mimetype);
 
         // Process added/default associations by finding their desktop files.
         // Candidates only: defaults first, then added associations.
         added.extend(defaults);
-        process_added_associations(added, &blacklist, &mut seen, &mut results);
 
         // Add "Removed Associations" to blacklist
         blacklist.extend(removed);
 
-        // Look for desktop files in data directories (not config), but scan
-        // each directory only once: the desktop-specific and generic
-        // mimeapps.list variants share it.
-        if let Some(mimeapps_dir) = mimeapps_path.parent().filter(|dir| is_data_directory(dir))
-            && scanned_dirs.insert(mimeapps_dir.to_path_buf())
-        {
-            process_desktop_files(mimeapps_dir, &mimetype, &blacklist, &mut seen, &mut results);
-            blacklist_desktop_files(mimeapps_dir, &mut blacklist);
-        }
+        process_added_associations(added, &blacklist, &mut seen, &mut results);
     }
+    // Flush the last deferred data-directory scan.
+    scan_data_dir(
+        pending_scan.take(),
+        &mimetype,
+        &mut blacklist,
+        &mut scanned_dirs,
+        &mut seen,
+        &mut results,
+    );
 
     results
+}
+
+/// Scan `dir` (when present and not scanned yet) for desktop files declaring
+/// `mimetype`, then blacklist the directory's desktop files so
+/// lower-precedence data directories cannot re-add the same desktop ids.
+fn scan_data_dir(
+    dir: Option<PathBuf>,
+    mimetype: &str,
+    blacklist: &mut HashSet<String>,
+    scanned_dirs: &mut HashSet<PathBuf>,
+    seen: &mut HashSet<String>,
+    results: &mut Vec<AppInfo>,
+) {
+    let Some(dir) = dir else { return };
+    if !scanned_dirs.insert(dir.clone()) {
+        return;
+    }
+    process_desktop_files(&dir, mimetype, blacklist, seen, results);
+    blacklist_desktop_files(&dir, blacklist);
 }
 
 /// Resolve the user-configured default application for `path` per the XDG
@@ -573,6 +618,13 @@ pub fn get_default_app_for_file_linux(path: &Path) -> Option<AppInfo> {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::sync::Mutex;
+
+    /// Serializes the tests that mutate the XDG environment: nextest runs
+    /// every test in its own process, but a plain multi-threaded
+    /// `cargo test` run would otherwise execute them concurrently in a
+    /// single process and race on the environment.
+    static XDG_ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_parse_mimeapps_file() {
@@ -736,6 +788,8 @@ image/jpeg=gimp.desktop;gthumb.desktop;eog.desktop;
     fn test_get_default_app_for_file_precedence() {
         use std::process::id;
 
+        let _env_guard = XDG_ENV_TEST_LOCK.lock().unwrap();
+
         let temp = std::env::temp_dir().join(format!("kiorg_default_test_{}", id()));
         let config_home = temp.join("config");
         let data_home = temp.join("data");
@@ -869,15 +923,21 @@ image/jpeg=gimp.desktop;gthumb.desktop;eog.desktop;
 
     /// End-to-end test for [`get_apps_for_file_linux`]: every mimeapps.list
     /// in the search order contributes candidates (a non-existent
-    /// desktop-specific file must not shadow the generic one), and a
-    /// desktop id resolved from an association is not added again by a
-    /// directory scan.
+    /// desktop-specific file must not shadow the generic one), a desktop id
+    /// resolved from an association is not added again by a directory scan,
+    /// an association from a data-directory mimeapps.list is not blocked by
+    /// that directory's own file blacklist, and a same-file removal
+    /// suppresses the file's own candidates.
     ///
     /// Mutates XDG env vars, so it relies on nextest's one-process-per-test
-    /// isolation (CI and local runs both use nextest).
+    /// isolation (CI and local runs both use nextest) and on
+    /// [`XDG_ENV_TEST_LOCK`] to stay safe under a plain multi-threaded
+    /// `cargo test` run.
     #[test]
     fn test_get_apps_for_file_merges_levels_and_dedups() {
         use std::process::id;
+
+        let _env_guard = XDG_ENV_TEST_LOCK.lock().unwrap();
 
         let temp = std::env::temp_dir().join(format!("kiorg_apps_test_{}", id()));
         let config_home = temp.join("config");
@@ -885,11 +945,14 @@ image/jpeg=gimp.desktop;gthumb.desktop;eog.desktop;
         fs::create_dir_all(&config_home).unwrap();
         fs::create_dir_all(data_home.join("applications")).unwrap();
 
-        // editor declares the MIME type (reachable through the directory
-        // scan); viewer does not (only reachable through an association).
+        // editor and banned declare the MIME type (reachable through the
+        // directory scan); viewer and bystander do not (only reachable
+        // through an association).
         for (id_str, name, extra) in [
             ("editor.desktop", "Editor", "MimeType=text/markdown;\n"),
+            ("banned.desktop", "Banned", "MimeType=text/markdown;\n"),
             ("viewer.desktop", "Viewer", ""),
+            ("bystander.desktop", "Bystander", ""),
         ] {
             fs::write(
                 data_home.join("applications").join(id_str),
@@ -905,11 +968,19 @@ image/jpeg=gimp.desktop;gthumb.desktop;eog.desktop;
             "[Default Applications]\ntext/markdown=viewer.desktop\n",
         )
         .unwrap();
-        // Generic file: editor is the default and viewer an added
-        // association; both files must contribute.
+        // Generic file: editor is the default, viewer an added association
+        // (both files must contribute), and banned is simultaneously
+        // defaulted and removed, so the same-file removal must win.
         fs::write(
             config_home.join("mimeapps.list"),
-            "[Default Applications]\ntext/markdown=editor.desktop\n\n[Added Associations]\ntext/markdown=viewer.desktop;\n",
+            "[Default Applications]\ntext/markdown=editor.desktop;banned.desktop\n\n[Added Associations]\ntext/markdown=viewer.desktop;\n\n[Removed Associations]\ntext/markdown=banned.desktop;\n",
+        )
+        .unwrap();
+        // Data-directory file: bystander is associated from the deprecated
+        // location inside the applications directory itself.
+        fs::write(
+            data_home.join("applications").join("mimeapps.list"),
+            "[Added Associations]\ntext/markdown=bystander.desktop;\n",
         )
         .unwrap();
 
@@ -917,9 +988,9 @@ image/jpeg=gimp.desktop;gthumb.desktop;eog.desktop;
         let sys_dirs = temp.join("sysdirs");
         fs::create_dir_all(&sys_dirs).unwrap();
 
-        // SAFETY: nextest runs every test in its own process, so mutating
-        // the process environment here cannot race with other tests (CI and
-        // local runs both use nextest).
+        // SAFETY: nextest runs every test in its own process, and
+        // XDG_ENV_TEST_LOCK serializes the environment-mutating tests under
+        // plain `cargo test`, so this cannot race with other tests.
         unsafe {
             std::env::set_var("XDG_CONFIG_HOME", &config_home);
             std::env::set_var("XDG_DATA_HOME", &data_home);
@@ -932,14 +1003,23 @@ image/jpeg=gimp.desktop;gthumb.desktop;eog.desktop;
         let md = temp.join("probe.md");
         fs::write(&md, b"# minimal markdown").unwrap();
 
-        // Both config files are parsed while the desktop-specific one
-        // exists: viewer (desktop-specific default) and editor (generic
-        // default); the directory scan must not add editor a second time.
+        let names =
+            |apps: Vec<AppInfo>| -> Vec<String> { apps.iter().map(|a| a.name.clone()).collect() };
+
+        // All three mimeapps.list files are parsed while the
+        // desktop-specific one exists: viewer (desktop-specific default),
+        // editor (generic default), bystander (data-directory added
+        // association, not blocked by the directory's file blacklist).
+        // banned is suppressed by its same-file removal, and the directory
+        // scan must not add editor a second time.
         let apps = get_apps_for_file_linux(&md);
-        let names: Vec<String> = apps.iter().map(|a| a.name.clone()).collect();
         assert_eq!(
-            names,
-            vec!["Viewer (viewer.desktop)", "Editor (editor.desktop)"]
+            names(apps),
+            vec![
+                "Viewer (viewer.desktop)",
+                "Editor (editor.desktop)",
+                "Bystander (bystander.desktop)"
+            ]
         );
 
         // With the desktop-specific file removed but XDG_CURRENT_DESKTOP
@@ -947,10 +1027,13 @@ image/jpeg=gimp.desktop;gthumb.desktop;eog.desktop;
         // desktop-specific variant must not claim the directory.
         fs::remove_file(config_home.join("example-mimeapps.list")).unwrap();
         let apps = get_apps_for_file_linux(&md);
-        let names: Vec<String> = apps.iter().map(|a| a.name.clone()).collect();
         assert_eq!(
-            names,
-            vec!["Viewer (viewer.desktop)", "Editor (editor.desktop)"]
+            names(apps),
+            vec![
+                "Viewer (viewer.desktop)",
+                "Editor (editor.desktop)",
+                "Bystander (bystander.desktop)"
+            ]
         );
 
         // Without a desktop env at all, the same entries are resolved and
@@ -960,10 +1043,13 @@ image/jpeg=gimp.desktop;gthumb.desktop;eog.desktop;
             std::env::remove_var("XDG_CURRENT_DESKTOP");
         }
         let apps = get_apps_for_file_linux(&md);
-        let names: Vec<String> = apps.iter().map(|a| a.name.clone()).collect();
         assert_eq!(
-            names,
-            vec!["Viewer (viewer.desktop)", "Editor (editor.desktop)"]
+            names(apps),
+            vec![
+                "Viewer (viewer.desktop)",
+                "Editor (editor.desktop)",
+                "Bystander (bystander.desktop)"
+            ]
         );
 
         // Clean up
