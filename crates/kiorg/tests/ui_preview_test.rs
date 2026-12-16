@@ -2,11 +2,12 @@
 mod ui_test_helpers;
 
 use egui::Key;
-use kiorg::models::preview_content::PreviewContent;
+use kiorg::models::preview_content::{PreviewContent, metadata};
 use tempfile::tempdir;
 use ui_test_helpers::{
-    create_harness, create_test_image, create_test_pdf, create_test_tar, create_test_video,
-    create_test_zip, wait_for_condition, wait_for_condition_with_timeout,
+    create_harness, create_test_3mf, create_test_image, create_test_pdf, create_test_step,
+    create_test_stl, create_test_tar, create_test_video, create_test_zip, wait_for_condition,
+    wait_for_condition_with_timeout,
 };
 
 /// Test for text preview of regular text files
@@ -29,7 +30,7 @@ fn test_text_file_preview() {
 
     wait_for_condition(|| {
         match harness.state().preview_content.as_ref() {
-            Some(PreviewContent::Text(_)) | Some(PreviewContent::HighlightedCode { .. }) => true, // Text preview loaded
+            Some(PreviewContent::Text(_)) | Some(PreviewContent::HighlightedCode(_)) => true, // Text preview loaded
             _ => {
                 harness.step(); // Continue stepping until the text preview loads
                 false
@@ -45,12 +46,9 @@ fn test_text_file_preview() {
                 "Preview content should contain the text file content"
             );
         }
-        Some(PreviewContent::HighlightedCode {
-            content,
-            language: _,
-        }) => {
+        Some(PreviewContent::HighlightedCode(code)) => {
             assert!(
-                content.contains("This is a test text file content"),
+                code.text.contains("This is a test text file content"),
                 "Preview content should contain the text file content"
             );
         }
@@ -59,6 +57,20 @@ fn test_text_file_preview() {
         }
         None => panic!("Preview content should not be None"),
     }
+}
+
+#[test]
+fn refresh_empty_directory_clears_previous_preview() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("only.txt");
+    std::fs::write(&path, "previous selection").unwrap();
+    let mut harness = create_harness(&root);
+    harness.step();
+    assert!(harness.state().preview_content.is_some());
+    std::fs::remove_file(path).unwrap();
+    harness.state_mut().refresh_entries();
+    harness.step();
+    assert!(harness.state().preview_content.is_none());
 }
 
 /// Test for text preview of binary files
@@ -187,6 +199,38 @@ fn test_image_preview() {
             panic!("Preview content should be Image variant, got {other:?}");
         }
         None => panic!("Preview content should not be None"),
+    }
+}
+
+/// Test for HEIC preview through the heifer decoder registered with the `image` crate
+#[test]
+fn test_heic_preview() {
+    heifer::image_crate::register_image_decoder_hooks();
+    let temp_dir = tempdir().unwrap();
+
+    let file = std::fs::File::create(temp_dir.path().join("test.HEIC")).unwrap();
+    image::DynamicImage::new_rgb8(64, 48)
+        .write_with_encoder(heifer::image_crate::HeifEncoder::new(file))
+        .unwrap();
+
+    let mut harness = create_harness(&temp_dir);
+    harness.key_press(Key::J);
+    harness.step();
+
+    wait_for_condition(|| {
+        harness.step();
+        matches!(
+            harness.state().preview_content.as_ref(),
+            Some(PreviewContent::Image(_))
+        )
+    });
+
+    match &harness.state().preview_content {
+        Some(PreviewContent::Image(image_meta)) => assert_eq!(
+            image_meta.metadata.get(metadata::IMG_DIMENSIONS),
+            Some(&"64x48 pixels".to_string())
+        ),
+        other => panic!("Preview content should be Image variant, got {other:?}"),
     }
 }
 
@@ -451,5 +495,112 @@ fn test_pdf_page_count_in_preview_content() {
         _other => {
             panic!("PDF expected");
         }
+    }
+}
+
+/// Test that STL files load as a mesh preview
+#[test]
+fn test_stl_preview() {
+    let temp_dir = tempdir().unwrap();
+    let stl_path = temp_dir.path().join("mesh.stl");
+    create_test_stl(&stl_path);
+
+    let mut harness = create_harness(&temp_dir);
+    harness.key_press(Key::J);
+    harness.step();
+
+    wait_for_condition(|| {
+        harness.step();
+        matches!(
+            harness.state().preview_content.as_ref(),
+            Some(PreviewContent::Mesh(_))
+        )
+    });
+
+    match &harness.state().preview_content {
+        Some(PreviewContent::Mesh(mesh_meta)) => {
+            assert_eq!(mesh_meta.format, "STL (Binary)");
+            assert_eq!(
+                mesh_meta.triangle_count,
+                kiorg::models::preview_content::TriangleCount::Exact(4)
+            );
+            assert_eq!(mesh_meta.displayed_triangles(), 4);
+            assert_eq!(mesh_meta.vertices.len(), 4 * 3);
+            assert!(!mesh_meta.is_truncated());
+        }
+        Some(other) => panic!("Preview content should be Mesh variant, got {other:?}"),
+        None => panic!("Preview content should not be None"),
+    }
+}
+
+/// Test that 3MF files load as a mesh preview
+#[test]
+fn test_3mf_preview() {
+    let temp_dir = tempdir().unwrap();
+    let path = temp_dir.path().join("mesh.3mf");
+    create_test_3mf(&path);
+
+    let mut harness = create_harness(&temp_dir);
+    harness.key_press(Key::J);
+    harness.step();
+
+    wait_for_condition(|| {
+        harness.step();
+        matches!(
+            harness.state().preview_content.as_ref(),
+            Some(PreviewContent::Mesh(_))
+        )
+    });
+
+    match &harness.state().preview_content {
+        Some(PreviewContent::Mesh(mesh_meta)) => {
+            assert_eq!(mesh_meta.format, "3MF");
+            assert_eq!(
+                mesh_meta.triangle_count,
+                kiorg::models::preview_content::TriangleCount::Exact(1)
+            );
+            assert_eq!(mesh_meta.vertices.len(), 3);
+        }
+        Some(other) => panic!("Preview content should be Mesh variant, got {other:?}"),
+        None => panic!("Preview content should not be None"),
+    }
+}
+
+/// Test that STEP files load as a tessellated mesh preview
+#[test]
+fn test_step_preview() {
+    let temp_dir = tempdir().unwrap();
+    let path = temp_dir.path().join("mesh.step");
+    create_test_step(&path);
+
+    let mut harness = create_harness(&temp_dir);
+    harness.key_press(Key::J);
+    harness.step();
+
+    wait_for_condition_with_timeout(
+        || {
+            harness.step();
+            matches!(
+                harness.state().preview_content.as_ref(),
+                Some(PreviewContent::Mesh(_))
+            )
+        },
+        std::time::Duration::from_secs(10),
+    );
+
+    match &harness.state().preview_content {
+        Some(PreviewContent::Mesh(mesh_meta)) => {
+            assert_eq!(mesh_meta.format, "STEP");
+            assert!(
+                matches!(
+                    mesh_meta.triangle_count,
+                    kiorg::models::preview_content::TriangleCount::Exact(n) if n >= 12
+                ),
+                "expected tessellated cube, got {:?}",
+                mesh_meta.triangle_count
+            );
+        }
+        Some(other) => panic!("Preview content should be Mesh variant, got {other:?}"),
+        None => panic!("Preview content should not be None"),
     }
 }

@@ -14,7 +14,7 @@ use crate::config::{self, LEFT_PANEL_RATIO, PREVIEW_PANEL_RATIO, colors::AppColo
 use crate::input;
 use crate::models::preview_content::PreviewContent;
 use crate::models::tab::{TabManager, TabManagerState};
-use crate::open_wrap::{open_that, open_with};
+use crate::open_wrap::{open_that, open_with, parse_desktop_exec};
 use crate::ui::egui_notify::Toasts;
 use crate::ui::popup::delete::DeleteConfirmResult;
 use crate::ui::popup::{
@@ -89,44 +89,42 @@ const STATE_FILE_NAME: &str = "state.json";
 // Layout constants
 const PANEL_SPACING: f32 = 5.0; // Space between panels
 
-fn create_fs_watcher(
-    watch_dir: &Path,
-) -> Result<(notify::RecommendedWatcher, Arc<AtomicBool>), std::io::Error> {
-    let notify_fs_change = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
+// On macOS, notify keys watches by canonical path. Track the same identity so
+// removing one symlink alias doesn't drop a watch still needed by another.
+#[inline]
+fn watch_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|e| {
+        tracing::warn!("Failed to canonicalize watch path {}: {e}", path.display());
+        path.to_path_buf()
+    })
+}
 
-    let mut fs_watcher = match notify::recommended_watcher(tx) {
-        Ok(watcher) => watcher,
-        Err(e) => return Err(std::io::Error::other(e.to_string())),
-    };
+#[derive(Default)]
+struct FsChanges {
+    current: PathBuf,
+    canonical: Option<PathBuf>,
+    refresh_current: bool,
+    refresh_parent: bool,
+}
 
-    if let Err(e) = fs_watcher.watch(watch_dir, RecursiveMode::NonRecursive) {
-        return Err(std::io::Error::other(format!("Failed to watch path: {e}")));
-    }
-
-    let notify_fs_change_clone = notify_fs_change.clone();
-    std::thread::spawn(move || {
-        loop {
-            for res in &rx {
-                match res {
-                    Ok(event) => match event.kind {
-                        notify::EventKind::Remove(_)
-                        | notify::EventKind::Modify(_)
-                        | notify::EventKind::Create(_) => {
-                            notify_fs_change_clone
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        _ => {}
-                    },
-                    Err(e) => {
-                        eprintln!("File system watcher error: {e}");
-                    }
-                }
-            }
+impl FsChanges {
+    fn record(&mut self, event: notify::Event) {
+        use notify::EventKind;
+        if event.need_rescan() {
+            self.refresh_current = true;
+        } else if matches!(
+            event.kind,
+            EventKind::Remove(_) | EventKind::Modify(_) | EventKind::Create(_)
+        ) {
+            let affects_current = event.paths.is_empty()
+                || event.paths.iter().any(|path| {
+                    let matches_dir = |dir: &Path| path == dir || path.parent() == Some(dir);
+                    matches_dir(&self.current) || self.canonical.as_deref().is_some_and(matches_dir)
+                });
+            self.refresh_current |= affects_current;
+            self.refresh_parent |= !affects_current;
         }
-    });
-
-    Ok((fs_watcher, notify_fs_change))
+    }
 }
 
 /// Returns the fallback directory path to use when no valid path is available.
@@ -140,6 +138,15 @@ fn fallback_initial_dir() -> PathBuf {
 pub struct AppState {
     pub tab_manager: TabManagerState,
     // Add more fields here in the future
+}
+
+/// Scroll area geometry captured from the previous frame, used to keep the
+/// configured scrolloff context rows around the keyboard selection.
+#[derive(Clone, Copy, Debug)]
+pub struct ScrollSnapshot {
+    pub offset_y: f32,
+    pub content_height: f32,
+    pub viewport_height: f32,
 }
 
 pub struct Kiorg {
@@ -165,13 +172,15 @@ pub struct Kiorg {
     // fields that get reset after changing directories
     // TODO: will it crash the app if large amount of entries are deleted in the same dir?
     pub scroll_range: Option<std::ops::Range<usize>>,
+    pub scroll_state: Option<ScrollSnapshot>,
     // Popup management
     pub show_popup: Option<PopupType>,
     pub clipboard: Option<Clipboard>,
     pub search_bar: SearchBar,
     pub terminal_ctx: Option<terminal::TerminalContext>,
-    pub notify_fs_change: Arc<AtomicBool>,
+    fs_changes: Arc<std::sync::Mutex<FsChanges>>,
     pub fs_watcher: notify::RecommendedWatcher,
+    watched_paths: Vec<PathBuf>,
     // Track files that are currently being opened
     pub files_being_opened: HashMap<PathBuf, Arc<AtomicBool>>,
     // Async notification system for background operations
@@ -195,6 +204,32 @@ pub struct Kiorg {
     pub picker: Option<crate::picker::PickerState>,
 }
 
+/// Resolves the application that should handle `path`: the user-configured
+/// default via the XDG mime-apps spec when one resolves, falling back to the
+/// first associated application.
+///
+/// Linux only: the XDG lookup targets the Linux default-app misclassification
+/// that xdg-open suffers from. On other platforms (and in testing builds) the
+/// lookup is skipped, so `open_file` keeps its previous behavior there —
+/// resolved macOS results are `.app` bundle directories, which are not
+/// directly executable.
+///
+/// Disabled in testing builds specifically: integration tests observe the open
+/// flow through the `open_wrap` mocks, and CI machines have a real mime
+/// database whose lookup would bypass the mocks and break the open-call
+/// assertions. The real resolution logic is covered by the `mimeapps` crate's
+/// own tests.
+#[cfg(all(target_os = "linux", not(any(test, feature = "testing"))))]
+fn resolve_mimeapps_app(path: &std::path::Path) -> Option<mimeapps::AppInfo> {
+    mimeapps::get_default_app_for_file(path)
+        .or_else(|| mimeapps::get_apps_for_file(path).into_iter().next())
+}
+
+#[cfg(not(all(target_os = "linux", not(any(test, feature = "testing")))))]
+fn resolve_mimeapps_app(_path: &std::path::Path) -> Option<mimeapps::AppInfo> {
+    None
+}
+
 impl Kiorg {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
@@ -203,26 +238,27 @@ impl Kiorg {
     ) -> Result<Self, KiorgError> {
         let config = config::load_config_with_override(config_dir_override.as_deref())?;
 
+        // Apply user-configured font zoom before any UI is rendered
+        if let Some(font) = &config.font
+            && let Some(zoom) = font.zoom
+        {
+            cc.egui_ctx.set_zoom_factor(zoom);
+        }
+
         // Create merged shortcuts: start with defaults and apply user overrides
         let mut merged_shortcuts = config::shortcuts::default_shortcuts();
         if let Some(user_shortcuts) = &config.shortcuts {
-            // Apply user shortcuts over defaults - replace existing shortcuts for these actions
+            // Apply user shortcuts over defaults - replace existing shortcuts for
+            // these actions. Updates are deferred so that swapping the bindings of
+            // two actions doesn't conflict with the not-yet-overridden defaults;
+            // the tree is validated and rebuilt once, after all overrides.
             for (action, shortcuts_list) in user_shortcuts {
-                if let Err(shortcut_error) =
-                    merged_shortcuts.set_shortcuts(*action, shortcuts_list.clone())
-                {
-                    return Err(KiorgError::ConfigError(
-                        crate::config::ConfigError::ValueError(
-                            shortcut_error,
-                            std::path::PathBuf::from("__merged_shortcuts__"),
-                        ),
-                    ));
-                }
+                merged_shortcuts.set_shortcuts_deferred(*action, shortcuts_list.clone());
             }
         }
 
-        // Ensure the shortcut tree is built after merging
-        if let Err(tree_error) = merged_shortcuts.ensure_tree_built() {
+        // Validate the merged bindings and build the shortcut tree
+        if let Err(tree_error) = merged_shortcuts.rebuild_tree() {
             return Err(KiorgError::ConfigError(
                 crate::config::ConfigError::ValueError(
                     tree_error,
@@ -279,10 +315,17 @@ impl Kiorg {
             }
         };
 
-        let (fs_watcher, notify_fs_change) = match create_fs_watcher(initial_path.as_path()) {
-            Ok(watcher) => watcher,
-            Err(e) => return Err(KiorgError::WatcherError(e.to_string())),
-        };
+        let fs_changes = Arc::new(std::sync::Mutex::new(FsChanges::default()));
+        let changes = Arc::clone(&fs_changes);
+        let mut fs_watcher = notify::recommended_watcher(move |result| match result {
+            Ok(event) => changes.lock().expect("filesystem changes").record(event),
+            Err(e) => tracing::error!("File system watcher error: {e}"),
+        })
+        .map_err(|e| KiorgError::WatcherError(e.to_string()))?;
+        let initial_watch = watch_path(&initial_path);
+        fs_watcher
+            .watch(&initial_watch, RecursiveMode::NonRecursive)
+            .map_err(|e| KiorgError::WatcherError(e.to_string()))?;
 
         let bookmarks = bookmark::load_bookmarks(config_dir_override.as_deref());
 
@@ -326,6 +369,7 @@ impl Kiorg {
             cached_preview_path: None,
             preview_content: None,
             scroll_range: None,
+            scroll_state: None,
             show_popup: None,
             clipboard: None,
             search_bar: SearchBar::new(),
@@ -334,9 +378,10 @@ impl Kiorg {
             key_buffer: Vec::new(),
             terminal_ctx: None,
             shutdown_requested: false,
-            notify_fs_change,
+            fs_changes,
             scroll_left_panel: false,
             fs_watcher,
+            watched_paths: vec![initial_watch],
             visit_history,
             history_saver,
             dragged_file: None,
@@ -344,6 +389,8 @@ impl Kiorg {
             inline_rename: None,
             picker: None,
         };
+
+        crate::ui::preview::mesh::init_wgpu(cc);
 
         app.refresh_entries();
         Ok(app)
@@ -478,7 +525,64 @@ impl Kiorg {
         })
     }
 
+    fn sync_fs_watcher(&mut self, rewatch_current: bool) {
+        let current_path = &self.tab_manager.current_tab_ref().current_path;
+        let current_watch = watch_path(current_path);
+        {
+            let mut changes = self.fs_changes.lock().expect("filesystem changes");
+            changes.current.clone_from(current_path);
+            changes.canonical = Some(current_watch.clone());
+        }
+        // Resolve the displayed parent independently: a symlink may point elsewhere.
+        let mut desired = Vec::with_capacity(2);
+        desired.push(current_watch.clone());
+        if let Some(parent_watch) = current_path.parent().map(watch_path)
+            && parent_watch != current_watch
+        {
+            desired.push(parent_watch);
+        }
+
+        // Unwatch paths that are no longer the active directory or its parent
+        self.watched_paths.retain(|watched| {
+            if desired.contains(watched) {
+                // Re-register recreated destinations without tearing down a live watch.
+                !rewatch_current || watched != &current_watch
+            } else {
+                if let Err(e) = self.fs_watcher.unwatch(watched) {
+                    tracing::warn!("Failed to unwatch {}: {e}", watched.display());
+                }
+                false
+            }
+        });
+
+        for path in desired {
+            if self.watched_paths.contains(&path) {
+                continue;
+            }
+            match self
+                .fs_watcher
+                .watch(path.as_path(), RecursiveMode::NonRecursive)
+            {
+                Ok(()) => {
+                    self.watched_paths.push(path);
+                }
+                Err(e) => {
+                    if path == current_watch {
+                        self.notify_error(format!("Failed to watch directory: {e}"));
+                    } else {
+                        tracing::warn!("Failed to watch parent {}: {e}", path.display());
+                    }
+                }
+            }
+        }
+    }
+
     pub fn refresh_entries(&mut self) {
+        self.refresh_entries_with_watch(false);
+    }
+
+    fn refresh_entries_with_watch(&mut self, rewatch_current: bool) {
+        self.sync_fs_watcher(rewatch_current);
         self.tab_manager.refresh_entries();
         // tab_manager.refresh_entries() will refresh both parent and current directory entries
         // so always refocus left panel after refresh
@@ -506,6 +610,23 @@ impl Kiorg {
         // Always ensure selection is visible and invalidate preview cache
         self.ensure_selected_visible = true;
         self.cached_preview_path = None; // Invalidate preview cache
+
+        if let Some(rename) = &self.inline_rename {
+            let tab = self.tab_manager.current_tab_mut();
+            let rename_index = tab
+                .entries
+                .iter()
+                .position(|e| e.meta.path == rename.original_path);
+            let is_visible =
+                rename_index.is_some_and(|idx| tab.get_cached_filtered_entries().contains(&idx));
+            if let Some(idx) = rename_index
+                && is_visible
+            {
+                tab.update_selection(idx);
+            } else {
+                self.cancel_rename();
+            }
+        }
     }
 
     pub fn set_selection(&mut self, index: usize) {
@@ -514,19 +635,18 @@ impl Kiorg {
             return;
         }
         tab.update_selection(index);
-        self.ensure_selected_visible = true;
         self.selection_changed = true;
     }
 
     pub fn delete_selected_entry(&mut self) {
         let tab = self.tab_manager.current_tab_mut();
 
-        if tab.is_range_selection_active() {
-            tab.apply_range_selection_to_marked();
-            tab.range_selection_start = None;
-        }
-
-        let entries_to_delete = if !tab.marked_entries.is_empty() {
+        let entries_to_delete = if let Some(paths) = tab.finish_range_selection() {
+            if paths.is_empty() {
+                return;
+            }
+            paths
+        } else if !tab.marked_entries.is_empty() {
             // Use marked entries for bulk deletion
             tab.marked_entries.iter().cloned().collect()
         } else if let Some(entry) = tab.selected_entry() {
@@ -547,7 +667,7 @@ impl Kiorg {
         let tab = self.tab_manager.current_tab_mut();
         if let Some(entry) = tab.selected_entry() {
             self.inline_rename = Some(Rename {
-                original_index: tab.selected_index,
+                original_path: entry.meta.path.clone(),
                 original_name: entry.name.clone(),
                 new_name: entry.name.clone(),
             });
@@ -555,17 +675,27 @@ impl Kiorg {
     }
 
     pub fn confirm_rename(&mut self) {
-        let Some(rename) = self.inline_rename.take() else {
+        let Some(rename) = self.inline_rename.as_ref() else {
             return;
         };
-        let new_name = rename.new_name.trim().to_string();
+        let new_name = rename.new_name.trim();
 
         if new_name.is_empty() || new_name == rename.original_name {
+            self.cancel_rename();
             return;
         }
 
+        if let Some(message) = crate::ui::rename::invalid_filename_message(new_name) {
+            self.notify_error(message);
+            return;
+        }
+
+        let original_path = rename.original_path.clone();
+        let new_name = new_name.to_owned();
+        self.cancel_rename();
+
         let tab = self.tab_manager.current_tab_mut();
-        if let Some(entry) = tab.entries.get(tab.selected_index) {
+        if let Some(entry) = tab.entries.iter().find(|e| e.meta.path == original_path) {
             let parent = entry.meta.path.parent().unwrap_or(&tab.current_path);
             let new_path = parent.join(new_name);
 
@@ -596,10 +726,12 @@ impl Kiorg {
     fn prepare_clipboard_operation(&mut self) -> Vec<PathBuf> {
         let tab = self.tab_manager.current_tab_mut();
 
-        // copy/cut exits range selection mode if active
-        if tab.is_range_selection_active() {
-            tab.apply_range_selection_to_marked();
-            tab.range_selection_start = None;
+        // copy/cut exits range selection mode if active and treats the filtered range as authoritative
+        if let Some(paths) = tab.finish_range_selection() {
+            if paths.is_empty() {
+                self.clipboard = None;
+            }
+            return paths;
         }
 
         // Check if we're operating on a single unmarked file while other files are marked
@@ -791,21 +923,13 @@ impl Kiorg {
         self.prev_path = Some(path);
         // Reset scroll_range to None when navigating to a new directory
         self.scroll_range = None;
+        self.scroll_state = None;
         // Exit range selection mode when changing directories
         tab.range_selection_start = None;
         self.search_bar.close();
         // Reset filter when closing search bar
         tab.update_filtered_cache(&None, false, false);
-
-        // Watch the new directory
-        if let Err(e) = self
-            .fs_watcher
-            .watch(tab.current_path.as_path(), RecursiveMode::NonRecursive)
-        {
-            self.notify_error(format!("Failed to watch directory: {e}"));
-        }
-
-        self.refresh_entries();
+        self.refresh_entries_with_watch(true);
     }
 
     pub fn navigate_to_dir(&mut self, path: PathBuf) {
@@ -893,6 +1017,36 @@ impl Kiorg {
     pub fn open_file(&mut self, path: PathBuf) {
         let path_clone = path.clone();
         self.open_file_internal(path, move || {
+            // Prefer an application resolved via the XDG mime-apps spec with
+            // shared-mime-info based detection: the fallback (xdg-open) uses
+            // legacy mimetype sniffing that misclassifies some files (e.g.
+            // text/markdown as text/plain) and opens the wrong application.
+            let app = resolve_mimeapps_app(&path_clone);
+            if let Some(app) = app {
+                // Tokenize the desktop entry Exec value with quote awareness;
+                // file field codes (%f, %F, %u, %U) expand to the opened file
+                // at their original position.
+                let Some((program, args)) = parse_desktop_exec(&app.path, &path_clone) else {
+                    return Err(format!(
+                        "No executable found in desktop entry: {}",
+                        app.path
+                    ));
+                };
+                let mut child = std::process::Command::new(program)
+                    .args(args)
+                    .spawn()
+                    .map_err(|e| format!("Failed to open file with '{}': {e}", app.name))?;
+                // Reap the child when it exits so it doesn't linger as a
+                // zombie. If the OS refuses to create the thread, skip
+                // reaping instead of panicking; the child is then reaped when
+                // kiorg exits.
+                let _ = std::thread::Builder::new()
+                    .name("kiorg-open-reaper".to_string())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+                return Ok(());
+            }
             open_that(&path_clone).map_err(|e| format!("Failed to open file: {e}"))
         });
     }
@@ -1004,8 +1158,6 @@ impl Kiorg {
                 .error(format!("Failed to save application state: {e}"));
         }
 
-        pdfium_bind::cleanup_cache();
-
         #[cfg(any(test, feature = "testing"))]
         crate::utils::preview_cache::purge_cache_dir();
     }
@@ -1079,10 +1231,14 @@ impl eframe::App for Kiorg {
         self.poll_popup_viewers(ui);
         self.check_notifications();
 
-        if self
-            .notify_fs_change
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        let (current_changed, parent_changed) = {
+            let mut changes = self.fs_changes.lock().expect("filesystem changes");
+            (
+                std::mem::take(&mut changes.refresh_current),
+                std::mem::take(&mut changes.refresh_parent),
+            )
+        };
+        if current_changed {
             // Store the currently selected file path in prev_path for refresh_entries to handle
             self.prev_path = {
                 let tab = self.tab_manager.current_tab_ref();
@@ -1090,9 +1246,20 @@ impl eframe::App for Kiorg {
             };
 
             self.refresh_entries();
+        } else if parent_changed {
+            self.tab_manager.refresh_parent_entries();
+            self.scroll_left_panel = true;
+        }
 
-            self.notify_fs_change
-                .store(false, std::sync::atomic::Ordering::Relaxed);
+        // Reload the active image preview if the viewport widened beyond its downscaled texture
+        let image_undersized = matches!(
+            &self.preview_content,
+            Some(PreviewContent::Image(img_meta))
+                if img_meta.is_undersized_for_width(self.calculate_right_panel_width(ui))
+        );
+        if image_undersized {
+            self.cached_preview_path = None;
+            self.selection_changed = true;
         }
 
         // Update preview cache only if selection changed

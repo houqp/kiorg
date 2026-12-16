@@ -149,7 +149,9 @@ pub fn handle_show_file_popup(app: &mut Kiorg, ctx: &egui::Context) {
                 cancel_sender,
             ))));
         }
-        crate::ui::preview::zip_extensions!() | crate::ui::preview::tar_extensions!() => {
+        crate::ui::preview::zip_extensions!()
+        | crate::ui::preview::tar_extensions!()
+        | crate::ui::preview::mesh_extensions!() => {
             app.show_popup = Some(PopupType::Preview);
         }
         crate::ui::preview::video_extensions!() => {
@@ -171,16 +173,24 @@ pub fn handle_show_file_popup(app: &mut Kiorg, ctx: &egui::Context) {
             ))));
         }
         v => {
-            if let Some(syntax) = crate::ui::preview::text::find_syntax_from_path(path) {
-                match crate::ui::preview::text::load_full_text(path, Some(syntax.name.as_str())) {
-                    Ok(content) => {
-                        app.preview_content = Some(content);
-                        app.show_popup = Some(PopupType::Preview);
-                    }
-                    Err(_) => {
-                        app.toasts.error("Failed to load text content for preview.");
-                    }
-                }
+            if app.cached_preview_path.as_deref() == Some(path.as_path())
+                && matches!(
+                    app.preview_content,
+                    Some(PreviewContent::HighlightedCode(_))
+                )
+            {
+                app.show_popup = Some(PopupType::Preview);
+            } else if let Some(syntax) = crate::ui::preview::text::find_syntax_from_path(path) {
+                let font_size = ctx.global_style().text_styles[&egui::TextStyle::Monospace].size;
+                crate::ui::preview::loading::load_preview_async(
+                    app,
+                    entry.meta.clone(),
+                    move |entry| {
+                        crate::ui::preview::text::load_full_text(&entry.path, syntax, font_size)
+                    },
+                );
+                app.cached_preview_path = Some(path.to_path_buf());
+                app.show_popup = Some(PopupType::Preview);
             } else {
                 app.toasts
                     .error(format!("Preview not implemented for file type: {v}."));
@@ -210,7 +220,7 @@ pub fn draw(ctx: &Context, app: &mut Kiorg) {
         selected_entry.map_or_else(|| "File Preview".to_string(), |entry| entry.name.clone())
     };
 
-    new_center_popup_window(&truncate_text(&window_title, popup_content_width))
+    new_center_popup_window(&truncate_text(ctx, &window_title, popup_content_width))
         .max_size(popup_size)
         .min_size(popup_size)
         .open(&mut keep_open)
@@ -258,12 +268,12 @@ fn render_content(
                     );
                 });
         }
-        PreviewContent::HighlightedCode { content, language } => {
+        PreviewContent::HighlightedCode(layout_job) => {
             // Display syntax highlighted code with both horizontal and vertical scrolling
             egui::ScrollArea::both()
                 .auto_shrink([false; 2])
                 .show(ui, |ui| {
-                    crate::ui::preview::text::render_highlighted(ui, content, language);
+                    crate::ui::preview::text::render_highlighted(ui, layout_job);
                 });
         }
         PreviewContent::Image(image_meta) => {
@@ -299,6 +309,15 @@ fn render_content(
                 .show(ui, |ui| {
                     crate::ui::preview::tar::render(ui, tar_entries, colors);
                 });
+        }
+        PreviewContent::Mesh(mesh_meta) => {
+            crate::ui::preview::mesh::render(
+                ui,
+                mesh_meta,
+                colors,
+                available_width,
+                available_height,
+            );
         }
         PreviewContent::PluginPreview { components } => {
             crate::ui::preview::plugin::render(

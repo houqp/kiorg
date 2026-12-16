@@ -238,27 +238,45 @@ impl Tab {
         })
     }
 
+    fn range_selected_indices(&self) -> Option<impl Iterator<Item = usize> + '_> {
+        let (start, end) = self.get_range_selection_range()?;
+        let entries_len = self.entries.len();
+        Some(
+            self.cached_filtered_entries
+                .iter()
+                .copied()
+                .filter(move |&i| (start..=end).contains(&i) && i < entries_len),
+        )
+    }
+
     /// Get all entries that are currently selected via range selection
     #[must_use]
-    pub fn get_range_selected_entries(&self) -> Option<&[DirEntry]> {
-        self.get_range_selection_range()
-            .map(|(start, end)| &self.entries[start..=end])
+    pub fn get_range_selected_entries(&self) -> Option<Vec<&DirEntry>> {
+        self.range_selected_indices()
+            .map(|indices| indices.map(|i| &self.entries[i]).collect())
     }
 
     /// Apply the current range selection to marked entries
     pub fn apply_range_selection_to_marked(&mut self) {
-        if let Some((start, end)) = self.get_range_selection_range() {
-            // Clear existing marked entries
-            self.marked_entries.clear();
+        let Some(paths) = self.range_selected_indices().map(|indices| {
+            indices
+                .map(|i| self.entries[i].meta.path.clone())
+                .collect::<Vec<_>>()
+        }) else {
+            return;
+        };
+        self.marked_entries.clear();
+        self.marked_entries.extend(paths);
+    }
 
-            // Add all entries in the visual selection range to marked entries
-            for i in start..=end {
-                if i < self.entries.len() {
-                    self.marked_entries
-                        .insert(self.entries[i].meta.path.clone());
-                }
-            }
+    /// Commit an active range selection into marked entries, exit range mode, and return the paths
+    pub fn finish_range_selection(&mut self) -> Option<Vec<PathBuf>> {
+        if !self.is_range_selection_active() {
+            return None;
         }
+        self.apply_range_selection_to_marked();
+        self.range_selection_start = None;
+        Some(self.marked_entries.iter().cloned().collect())
     }
 
     // Get the index of an entry by its path using the reverse index
@@ -599,26 +617,21 @@ impl TabManager {
         self.show_hidden = !self.show_hidden;
     }
 
-    pub fn refresh_entries(&mut self) {
-        // Store sort settings before borrowing self mutably
+    pub fn refresh_parent_entries(&mut self) {
         let sort_column = self.sort_column;
         let sort_order = self.sort_order;
         let show_hidden = self.show_hidden;
 
         let tab = self.current_tab_mut();
-        let current_path = tab.current_path.clone(); // Get current path from the tab
+        let current_path = tab.current_path.clone();
 
-        // Path changed or first load, perform full refresh
-        // --- Start: Parent Directory Logic ---
         tab.parent_entries.clear();
-        tab.parent_selected_index = 0; // Default selection
+        tab.parent_selected_index = 0;
 
         if let Some(parent) = current_path.parent() {
             tab.parent_entries = read_dir_entries(parent, show_hidden);
-            // Sort parent entries using the global sort settings
             sort_entries_by(&mut tab.parent_entries, sort_column, sort_order);
 
-            // Find current directory in parent entries after sorting
             if let Some(pos) = tab
                 .parent_entries
                 .iter()
@@ -626,8 +639,19 @@ impl TabManager {
             {
                 tab.parent_selected_index = pos;
             }
-        } // else: No parent (e.g., root), parent_entries remains empty
-        // --- End: Parent Directory Logic ---
+        }
+    }
+
+    pub fn refresh_entries(&mut self) {
+        self.refresh_parent_entries();
+
+        // Store sort settings before borrowing self mutably
+        let sort_column = self.sort_column;
+        let sort_order = self.sort_order;
+        let show_hidden = self.show_hidden;
+
+        let tab = self.current_tab_mut();
+        let current_path = tab.current_path.clone();
 
         // --- Start: Current Directory Logic ---
         tab.entries = read_dir_entries(&current_path, show_hidden); // Read entries for the current path

@@ -40,15 +40,14 @@ pub fn create_test_image(path: &PathBuf) -> PathBuf {
 /// Create a test zip file with some entries
 pub fn create_test_zip(path: &PathBuf) -> PathBuf {
     use std::io::Write;
-    use zip::write::FileOptions;
+    use zip::write::SimpleFileOptions;
 
     let file = std::fs::File::create(path).unwrap();
     let mut zip = zip::ZipWriter::new(file);
 
-    // Use explicit type annotation to fix the compiler error
-    let options = FileOptions::default()
+    let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Stored)
-        .unix_permissions(0o755) as FileOptions<'_, ()>;
+        .unix_permissions(0o755);
 
     // Add a few entries to the zip
     zip.start_file("file1.txt", options).unwrap();
@@ -118,14 +117,14 @@ pub fn create_test_tar(path: &PathBuf) -> PathBuf {
 /// Create a demo ZIP file for showcase
 pub fn create_demo_zip(path: &PathBuf) {
     use std::io::Write;
-    use zip::write::FileOptions;
+    use zip::write::SimpleFileOptions;
 
     let file = std::fs::File::create(path).unwrap();
     let mut zip = zip::ZipWriter::new(file);
 
-    let options = FileOptions::default()
+    let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Stored)
-        .unix_permissions(0o755) as FileOptions<'_, ()>;
+        .unix_permissions(0o755);
 
     // 1. Text file
     zip.start_file("README.txt", options).unwrap();
@@ -160,15 +159,14 @@ pub fn create_demo_zip(path: &PathBuf) {
 /// Create a minimal test EPUB file
 pub fn create_test_epub(path: &PathBuf) {
     use std::io::Write;
-    use zip::write::FileOptions;
+    use zip::write::SimpleFileOptions;
 
     let file = std::fs::File::create(path).unwrap();
     let mut zip = zip::ZipWriter::new(file);
 
-    // Use explicit type annotation to fix the compiler error
-    let options = FileOptions::default()
+    let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Stored)
-        .unix_permissions(0o755) as FileOptions<'_, ()>;
+        .unix_permissions(0o755);
 
     // Add mimetype file (required for EPUB)
     zip.start_file("mimetype", options).unwrap();
@@ -252,17 +250,23 @@ pub fn create_test_epub(path: &PathBuf) {
     assert!(path.exists());
 }
 
-/// Create a minimal test PDF file with multiple pages
+/// Create a minimal test PDF file with multiple pages of the same size
 pub fn create_test_pdf(path: &PathBuf, page_count: isize) {
-    // Create a minimal multi-page PDF using a simple approach
-    // This creates a basic PDF structure with the specified number of pages
-    let pdf_content = create_minimal_pdf_content(page_count);
+    let page_count = usize::try_from(page_count).unwrap_or(0);
+    let page_sizes = vec![(612, 792); page_count];
+    create_test_pdf_with_page_sizes(path, &page_sizes);
+}
+
+/// Create a minimal test PDF whose pages use the given media boxes, in points.
+pub fn create_test_pdf_with_page_sizes(path: &PathBuf, page_sizes: &[(u32, u32)]) {
+    let pdf_content = create_minimal_pdf_content(page_sizes);
     std::fs::write(path, pdf_content).unwrap();
     assert!(path.exists());
 }
 
-/// Generate minimal PDF content with the specified number of pages
-fn create_minimal_pdf_content(page_count: isize) -> Vec<u8> {
+/// Generate minimal PDF content with the specified page sizes, in points.
+fn create_minimal_pdf_content(page_sizes: &[(u32, u32)]) -> Vec<u8> {
+    let page_count = page_sizes.len() as isize;
     // Create a properly structured PDF that PDFium can parse
     let mut content = Vec::new();
     let mut offsets = Vec::new();
@@ -326,8 +330,9 @@ fn create_minimal_pdf_content(page_count: isize) -> Vec<u8> {
         );
         let stream_length = stream_content.len();
 
+        let (page_width, page_height) = page_sizes[i as usize];
         let page = format!(
-            "{page_obj_num} 0 obj\n<<\n/Type /Page\n/Parent 2 0 R\n/MediaBox [0 0 612 792]\n/Contents {content_obj_num} 0 R\n/Resources <<\n/Font <<\n/F1 <<\n/Type /Font\n/Subtype /Type1\n/BaseFont /Helvetica\n>>\n>>\n>>\n>>\nendobj\n"
+            "{page_obj_num} 0 obj\n<<\n/Type /Page\n/Parent 2 0 R\n/MediaBox [0 0 {page_width} {page_height}]\n/Contents {content_obj_num} 0 R\n/Resources <<\n/Font <<\n/F1 <<\n/Type /Font\n/Subtype /Type1\n/BaseFont /Helvetica\n>>\n>>\n>>\n>>\nendobj\n"
         );
         content.extend_from_slice(page.as_bytes());
 
@@ -621,6 +626,66 @@ pub fn create_test_video(path: &PathBuf) -> PathBuf {
     ];
 
     std::fs::write(path, mp4_data).unwrap();
+    assert!(path.exists());
+    path.clone()
+}
+
+/// Create a binary STL tetrahedron for preview tests.
+pub fn create_test_stl(path: &PathBuf) -> PathBuf {
+    fn tri(buf: &mut Vec<u8>, n: [f32; 3], v0: [f32; 3], v1: [f32; 3], v2: [f32; 3]) {
+        for v in [n, v0, v1, v2] {
+            for c in v {
+                buf.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        buf.extend_from_slice(&0u16.to_le_bytes());
+    }
+
+    let v0 = [1.0_f32, 1.0, 1.0];
+    let v1 = [1.0_f32, -1.0, -1.0];
+    let v2 = [-1.0_f32, 1.0, -1.0];
+    let v3 = [-1.0_f32, -1.0, 1.0];
+
+    let mut bytes = vec![0u8; kiorg::ui::preview::stl::BINARY_HEADER_LEN];
+    let count_at = kiorg::ui::preview::stl::BINARY_HEADER_LEN - std::mem::size_of::<u32>();
+    bytes[count_at..].copy_from_slice(&4u32.to_le_bytes());
+    tri(&mut bytes, [1.0, 1.0, -1.0], v0, v1, v2);
+    tri(&mut bytes, [1.0, -1.0, 1.0], v0, v3, v1);
+    tri(&mut bytes, [-1.0, 1.0, 1.0], v0, v2, v3);
+    tri(&mut bytes, [-1.0, -1.0, -1.0], v1, v3, v2);
+
+    std::fs::write(path, bytes).unwrap();
+    assert!(path.exists());
+    path.clone()
+}
+
+/// Create a one-triangle 3MF package for preview tests.
+pub fn create_test_3mf(path: &PathBuf) -> PathBuf {
+    let file = std::fs::File::create(path).unwrap();
+    kiorg::ui::preview::three_mf::write_simple_triangle_3mf(file).unwrap();
+    assert!(path.exists());
+    path.clone()
+}
+
+/// Create a unit-cube STEP file for preview tests.
+pub fn create_test_step(path: &PathBuf) -> PathBuf {
+    use truck_meshalgo::prelude::{Point3, Vector3};
+    use truck_modeling::builder;
+    use truck_stepio::out::{CompleteStepDisplay, StepHeaderDescriptor, StepModel};
+
+    let v = builder::vertex(Point3::new(0.0, 0.0, 0.0));
+    let e = builder::tsweep(&v, Vector3::unit_x());
+    let f = builder::tsweep(&e, Vector3::unit_y());
+    let cube = builder::tsweep(&f, Vector3::unit_z());
+    let step = CompleteStepDisplay::new(
+        StepModel::from(&cube.compress()),
+        StepHeaderDescriptor {
+            file_name: "cube.step".into(),
+            ..Default::default()
+        },
+    )
+    .to_string();
+    std::fs::write(path, step).unwrap();
     assert!(path.exists());
     path.clone()
 }

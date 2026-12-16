@@ -6,16 +6,33 @@ pub mod directory;
 pub mod ebook;
 pub mod image;
 pub mod loading;
+pub mod mesh;
 pub mod pdf;
 pub mod plugin;
+pub mod step;
+pub mod stl;
 pub mod tar;
 pub mod text;
+pub mod three_mf;
 pub mod video;
 pub mod zip;
 
 use crate::app::Kiorg;
-use crate::models::preview_content::PreviewContent;
+use crate::models::dir_entry::DirEntryMeta;
+use crate::models::preview_content::{MeshMeta, PreviewContent};
 use crate::utils::preview_cache;
+
+fn load_mesh_file(
+    entry: DirEntryMeta,
+    cancel: &loading::MeshCancellation,
+) -> Result<MeshMeta, String> {
+    match path_to_ext_info(&entry.path).as_str() {
+        "stl" => stl::load(entry, cancel),
+        "3mf" => three_mf::load(entry, cancel),
+        "step" | "stp" => step::load(entry, cancel),
+        other => Err(format!("unsupported mesh format: {other}")),
+    }
+}
 
 // return extension if available, otherwise return file name
 // returned values are always lowercased
@@ -76,6 +93,8 @@ macro_rules! image_extensions {
             | "gif"
             | "bmp"
             | "webp"
+            | "heic"
+            | "heif"
             | "svg"
             | "ora"
             | "otb"
@@ -115,9 +134,17 @@ macro_rules! epub_extensions {
     };
 }
 
+#[macro_export]
+macro_rules! mesh_extensions {
+    () => {
+        "stl" | "3mf" | "step" | "stp"
+    };
+}
+
 // Public macros for use in other modules
 pub use epub_extensions;
 pub use image_extensions;
+pub use mesh_extensions;
 pub use pdf_extensions;
 pub use tar_extensions;
 pub use video_extensions;
@@ -136,33 +163,15 @@ pub fn prefix_dir_name(name: &str) -> String {
 /// Update the preview cache based on the selected file
 pub fn update_selected_cache(app: &mut Kiorg, ctx: &egui::Context) {
     let tab = app.tab_manager.current_tab_ref();
-    let selected_path = tab
-        .entries
-        .get(tab.selected_index)
-        .map(|e| e.meta.path.clone());
-
-    // Check if the selected file is the same as the cached one in app
-    if selected_path.as_ref() == app.cached_preview_path.as_ref() {
-        return; // Cache hit, no need to update
-    }
-
-    // Cache miss, update the preview content in app
-    let maybe_entry = selected_path.as_ref().and_then(|p| {
-        tab.entries
-            .iter()
-            .find(|entry| &entry.meta.path == p)
-            .cloned() // Clone the entry data if found
-    });
-    app.cached_preview_path = selected_path; // Update the cached path in app regardless
-
-    let entry = match maybe_entry {
-        Some(entry) => entry,
-        None => {
-            app.preview_content = None; // No content to display
-            app.cached_preview_path = None; // Clear cache in app if no file is selected
-            return;
-        } // No entry selected, clear the preview content
+    let Some(entry) = tab.selected_entry() else {
+        app.preview_content = None;
+        app.cached_preview_path = None;
+        return;
     };
+    if app.cached_preview_path.as_ref() == Some(&entry.meta.path) {
+        return;
+    }
+    app.cached_preview_path = Some(entry.meta.path.clone());
 
     // do not cache directory list preview
     if entry.is_dir {
@@ -174,18 +183,27 @@ pub fn update_selected_cache(app: &mut Kiorg, ctx: &egui::Context) {
 
     let cache_key = preview_cache::calculate_cache_key(&entry.meta);
     if let Some(cached) = preview_cache::load_preview(&cache_key) {
-        match cached.try_into_preview_content(ctx) {
-            Ok(content) => {
-                app.preview_content = Some(content);
-                return;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to load cached preview for {:?}: {}",
-                    entry.meta.path,
-                    e
-                );
-                preview_cache::delete_preview(&cache_key);
+        let is_undersized_image = matches!(
+            &cached,
+            crate::models::preview_content::CachedPreviewContent::Image(img_meta)
+                if img_meta.is_undersized_for_width(app.calculate_right_panel_width(ctx))
+        );
+        if is_undersized_image {
+            preview_cache::delete_preview(&cache_key);
+        } else {
+            match cached.try_into_preview_content(ctx) {
+                Ok(content) => {
+                    app.preview_content = Some(content);
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to load cached preview for {:?}: {}",
+                        entry.meta.path,
+                        e
+                    );
+                    preview_cache::delete_preview(&cache_key);
+                }
             }
         }
     }
@@ -253,6 +271,11 @@ pub fn update_selected_cache(app: &mut Kiorg, ctx: &egui::Context) {
                     .map(|(meta, _)| PreviewContent::Pdf(meta))
             });
         }
+        mesh_extensions!() => {
+            loading::load_mesh_preview_async(app, entry.meta.clone(), move |entry, cancel| {
+                load_mesh_file(entry, cancel).map(PreviewContent::Mesh)
+            });
+        }
         // All other files
         _ => {
             let size = entry.size;
@@ -260,7 +283,8 @@ pub fn update_selected_cache(app: &mut Kiorg, ctx: &egui::Context) {
                 app.preview_content = Some(PreviewContent::text("Empty file".to_string()));
                 return;
             }
-            text::load_async(app, entry.meta.clone(), size);
+            let font_size = ctx.global_style().text_styles[&egui::TextStyle::Monospace].size;
+            text::load_async(app, entry.meta.clone(), size, font_size);
         }
     }
 }

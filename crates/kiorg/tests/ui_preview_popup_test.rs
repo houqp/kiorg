@@ -4,9 +4,12 @@ mod ui_test_helpers;
 use egui::Key;
 use kiorg::models::preview_content::PreviewContent;
 use kiorg::ui::popup::PopupType;
+use kiorg::ui::popup::pdf_viewer::PdfViewer;
 use tempfile::tempdir;
 use ui_test_helpers::{
-    create_harness, create_test_epub, create_test_image, shift_modifiers, wait_for_condition,
+    TestHarness, create_harness, create_test_epub, create_test_image,
+    create_test_pdf_with_page_sizes, shift_modifiers, wait_for_condition,
+    wait_for_condition_with_timeout,
 };
 
 /// Test that the image preview popup can be opened with the Shift+K shortcut
@@ -82,15 +85,21 @@ fn test_pdf_preview_popup_error_handling() {
         "PDF viewer popup should be opened to display the error"
     );
 
-    let success = wait_for_condition(|| {
-        harness.step();
-        // Verify the error message is displayed in the preview content
-        if let Some(PreviewContent::Text(text)) = harness.state().preview_content.as_ref() {
-            text.contains("File not in PDF format or corrupted")
-        } else {
-            false
-        }
-    });
+    // Invalid PDFs fail on a background thread. The default one second budget can
+    // expire before that result is applied, so keep the same three second floor
+    // used by the other PDF preview loads.
+    let success = wait_for_condition_with_timeout(
+        || {
+            harness.step();
+            // Verify the error message is displayed in the preview content
+            if let Some(PreviewContent::Text(text)) = harness.state().preview_content.as_ref() {
+                text.contains("File not in PDF format or corrupted")
+            } else {
+                false
+            }
+        },
+        std::time::Duration::from_secs(3),
+    );
     if !success {
         panic!(
             "Preview content should be Text with error message, but got: {:?}",
@@ -186,5 +195,117 @@ fn test_doc_preview_popup_page_count_metadata() {
     assert!(
         harness.state().show_popup.is_none(),
         "Preview popup should be closed after pressing Escape"
+    );
+}
+
+/// Zoom set on one page of the preview popup stays when the page changes,
+/// including when the pages have different sizes.
+#[test]
+fn test_pdf_preview_zoom_preserved_across_pages() {
+    let temp_dir = tempdir().unwrap();
+    let pdf_path = temp_dir.path().join("pages.pdf");
+    // A refit on the second page would pick a different zoom than the first.
+    create_test_pdf_with_page_sizes(&pdf_path, &[(144, 216), (72, 72)]);
+
+    let mut harness = create_harness(&temp_dir);
+    harness.key_press_modifiers(shift_modifiers(), Key::K);
+
+    // The page is rendered on a background thread, and the default one second budget is close to
+    // a full render even on an idle machine, so a loaded one shows the popup still loading.
+    let opened = wait_for_condition_with_timeout(
+        || {
+            harness.step();
+            displayed_pdf_zoom(&harness).is_some()
+        },
+        std::time::Duration::from_secs(10),
+    );
+    assert!(
+        opened,
+        "PDF popup should paint the first page, popup={:?}",
+        harness.state().show_popup
+    );
+
+    let (page, first_size, fit_zoom) = displayed_pdf_zoom(&harness).unwrap();
+    assert_eq!(page, 0);
+
+    harness.event(egui::Event::Zoom(2.0));
+    harness.step();
+
+    let (page, _, zoomed) =
+        displayed_pdf_zoom(&harness).expect("first page should still be painted after zoom");
+    assert_eq!(page, 0);
+    assert_zoom_close(zoomed, fit_zoom * 2.0);
+
+    harness.key_press(Key::PageDown);
+    harness.step();
+    let (page, second_size, zoom_on_next) =
+        displayed_pdf_zoom(&harness).expect("second page should be painted");
+    assert_eq!(page, 1);
+    assert!(
+        second_size.x < first_size.x && second_size.y < first_size.y,
+        "second page should render smaller than the first, {first_size:?} then {second_size:?}"
+    );
+    assert_zoom_close(zoom_on_next, zoomed);
+
+    harness.key_press(Key::PageUp);
+    harness.step();
+    let (page, _, zoom_on_prev) =
+        displayed_pdf_zoom(&harness).expect("first page should be painted again");
+    assert_eq!(page, 0);
+    assert_zoom_close(zoom_on_prev, zoomed);
+}
+
+fn displayed_pdf_zoom(harness: &TestHarness<'_>) -> Option<(isize, egui::Vec2, f32)> {
+    let (page, texture_id, texture_size) = loaded_pdf_texture(harness)?;
+    let rect = painted_texture_rect(harness, texture_id)?;
+    if texture_size.x <= 0.0 || texture_size.y <= 0.0 {
+        return None;
+    }
+    Some((page, texture_size, rect.width() / texture_size.x))
+}
+
+fn loaded_pdf_texture(harness: &TestHarness<'_>) -> Option<(isize, egui::TextureId, egui::Vec2)> {
+    let PopupType::Pdf(viewer) = harness.state().show_popup.as_ref()? else {
+        return None;
+    };
+    let PdfViewer::Loaded(content) = viewer.as_ref() else {
+        return None;
+    };
+    let texture = content.meta._texture_handle.as_ref()?;
+    let [width, height] = texture.size();
+    Some((
+        content.meta.current_page,
+        texture.id(),
+        egui::vec2(width as f32, height as f32),
+    ))
+}
+
+fn painted_texture_rect(
+    harness: &TestHarness<'_>,
+    texture_id: egui::TextureId,
+) -> Option<egui::Rect> {
+    fn walk(shape: &egui::Shape, texture_id: egui::TextureId) -> Option<egui::Rect> {
+        match shape {
+            egui::Shape::Rect(rect) => rect
+                .brush
+                .as_ref()
+                .and_then(|brush| (brush.fill_texture_id == texture_id).then_some(rect.rect)),
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| walk(shape, texture_id)),
+            _ => None,
+        }
+    }
+
+    harness
+        .output()
+        .shapes
+        .iter()
+        .find_map(|clipped| walk(&clipped.shape, texture_id))
+}
+
+fn assert_zoom_close(actual: f32, expected: f32) {
+    let delta = (actual - expected).abs();
+    assert!(
+        delta < 0.02,
+        "zoom {actual} should stay near {expected} (delta {delta})"
     );
 }

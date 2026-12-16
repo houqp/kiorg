@@ -110,6 +110,22 @@ fn image_path_to_uri(path: &Path) -> String {
     format!("file://{}", path.display())
 }
 
+/// Decode to sRGB: most HEIC photos are Display P3, which the `image` decoder leaves unconverted
+fn decode_heif(path: &Path) -> Result<image::DynamicImage, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("failed to open image: {e}"))?;
+    let options = heifer::Options::new().with_fallback_to_coded_color(true);
+    let decoded = heifer::decode_reader_srgb_rgba8(std::io::BufReader::new(file), &options)
+        .map_err(|e| format!("Failed to decode image: {e}"))?;
+
+    let (width, height) = (decoded.width, decoded.height);
+    if decoded.has_alpha {
+        image::RgbaImage::from_raw(width, height, decoded.data).map(Into::into)
+    } else {
+        image::RgbImage::from_raw(width, height, decoded.into_rgb8()).map(Into::into)
+    }
+    .ok_or_else(|| "Failed to decode image: unexpected size".to_string())
+}
+
 /// Read image file, extract metadata, and create `PreviewContent`
 pub fn read_image_with_metadata(
     entry: DirEntryMeta,
@@ -233,9 +249,10 @@ pub fn read_image_with_metadata(
     }
     .unwrap_or(false);
 
-    let mut img = match image::DynamicImage::from_decoder(decoder) {
-        Ok(img) => img,
-        Err(e) => return Err(format!("Failed to decode image: {e}")),
+    let mut img = match super::path_to_ext_info(&entry.path).as_str() {
+        "heic" | "heif" => decode_heif(&entry.path)?,
+        _ => image::DynamicImage::from_decoder(decoder)
+            .map_err(|e| format!("Failed to decode image: {e}"))?,
     };
 
     img.apply_orientation(orientation);
@@ -249,46 +266,22 @@ pub fn read_image_with_metadata(
 
     let texture_id = format!("image_{}", entry.path.display());
 
-    if !skip_cache {
-        let title_clone = title.clone();
-        let metadata_clone = metadata.clone();
-        let exif_data_clone = exif_data.clone();
-        let img_clone = img.clone();
-
-        std::thread::spawn(move || {
-            let mut png_bytes = Vec::new();
-            if img_clone
-                .write_to(
-                    &mut std::io::Cursor::new(&mut png_bytes),
-                    image::ImageFormat::Png,
-                )
-                .is_ok()
-            {
-                let cached_content = CachedPreviewContent::Image(CachedImageMeta {
-                    title: title_clone,
-                    metadata: metadata_clone,
-                    exif_data: exif_data_clone,
-                    cache_bytes: Some(png_bytes),
-                    uri: None,
-                });
-                let cache_key = preview_cache::calculate_cache_key(&entry);
-                if let Err(e) = preview_cache::save_preview(&cache_key, &cached_content) {
-                    tracing::warn!("Failed to save image preview cache: {}", e);
-                }
-            }
-        });
-    }
-
-    // Resize for UI texture to save GPU memory
+    // Resize for UI texture to save GPU memory (also reduces cache encode cost)
     if let Some(w) = available_width {
         let (width, height) = img.dimensions();
         // Only resize if the image is larger than the available width
         // Cast w to u32 for comparison and resizing
         let w_u32 = w as u32;
-        if width > w_u32 {
-            let ratio = height as f64 / width as f64;
-            let new_height = (w as f64 * ratio) as u32;
-            img = img.resize(w_u32, new_height, image::imageops::FilterType::Triangle);
+        if w_u32 > 0 && width > w_u32 {
+            // Round height up so aspect-preserving resize is constrained by width
+            // and reaches `w_u32` instead of `w_u32 - 1`.
+            let new_height =
+                ((f64::from(w_u32) * f64::from(height)) / f64::from(width)).ceil() as u32;
+            img = img.resize(
+                w_u32,
+                new_height.max(1),
+                image::imageops::FilterType::Triangle,
+            );
         }
     }
 
@@ -334,6 +327,35 @@ pub fn read_image_with_metadata(
     let pixels = rgba8_img.as_flat_samples();
     let color_image = egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_slice());
     let texture = ctx.load_texture(texture_id, color_image, egui::TextureOptions::default());
+
+    if !skip_cache {
+        let title_clone = title.clone();
+        let metadata_clone = metadata.clone();
+        let exif_data_clone = exif_data.clone();
+
+        preview_cache::save_preview_async(move || {
+            let mut png_bytes = Vec::new();
+            if img
+                .write_to(
+                    &mut std::io::Cursor::new(&mut png_bytes),
+                    image::ImageFormat::Png,
+                )
+                .is_ok()
+            {
+                let cached_content = CachedPreviewContent::Image(CachedImageMeta {
+                    title: title_clone,
+                    metadata: metadata_clone,
+                    exif_data: exif_data_clone,
+                    cache_bytes: Some(png_bytes),
+                    uri: None,
+                });
+                let cache_key = preview_cache::calculate_cache_key(&entry);
+                if let Err(e) = preview_cache::save_preview(&cache_key, &cached_content) {
+                    tracing::warn!("Failed to save image preview cache: {}", e);
+                }
+            }
+        });
+    }
 
     let meta = crate::models::preview_content::ImageMeta::new(title, metadata, texture, exif_data);
 
@@ -451,4 +473,29 @@ pub fn render_interactive(
             ui.ctx().data_mut(|d| d.insert_temp(id.with("zoom"), zoom));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_heif_converts_display_p3_to_srgb() {
+        let pixels = image::RgbImage::from_pixel(64, 64, image::Rgb([200, 100, 100]));
+        let mut heic = Vec::new();
+        image::DynamicImage::from(pixels)
+            .write_with_encoder(heifer::image_crate::HeifEncoder::new(&mut heic))
+            .unwrap();
+        // Relabel the colour primaries (the u16 after `nclx`) as Display P3 (12)
+        let nclx = heic.windows(4).position(|w| w == b"nclx").unwrap();
+        heic[nclx + 4..nclx + 6].copy_from_slice(&12u16.to_be_bytes());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p3.heic");
+        std::fs::write(&path, heic).unwrap();
+
+        // The same colour needs more red and less green in the smaller sRGB gamut
+        let [r, g, _] = decode_heif(&path).unwrap().to_rgb8()[(32, 32)].0;
+        assert!(r > 205 && g < 97, "not converted: r={r} g={g}");
+    }
 }

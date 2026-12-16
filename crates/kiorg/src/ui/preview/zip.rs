@@ -83,12 +83,13 @@ pub fn read_zip_entries(entry: DirEntryMeta) -> Result<Vec<ZipEntry>, String> {
 
         let size = file.size();
         let is_dir = file.is_dir();
-        // Create a ZipEntry from the file
-        let entry = ZipEntry {
-            name: file.name().to_string(),
-            size,
-            is_dir,
+        // zip 9 returns an error for names that are not valid UTF-8. Preview
+        // still shows those entries with a lossy name.
+        let name = match file.name() {
+            Ok(name) => name.into_owned(),
+            Err(_) => String::from_utf8_lossy(file.name_raw()).into_owned(),
         };
+        let entry = ZipEntry { name, size, is_dir };
 
         entries.push(entry);
     }
@@ -100,9 +101,9 @@ pub fn read_zip_entries(entry: DirEntryMeta) -> Result<Vec<ZipEntry>, String> {
         _ => a.name.cmp(&b.name),
     });
 
-    // Spawn background task to save cache
+    // Queue cache save on shared background worker
     let cached = CachedPreviewContent::Zip(entries.clone());
-    std::thread::spawn(move || {
+    preview_cache::save_preview_async(move || {
         let cache_key = preview_cache::calculate_cache_key(&entry);
         if let Err(e) = preview_cache::save_preview(&cache_key, &cached) {
             tracing::warn!("Failed to save zip preview cache: {}", e);

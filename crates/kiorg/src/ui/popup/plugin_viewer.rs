@@ -75,7 +75,7 @@ impl PluginViewer {
 
         let window_title = crate::ui::popup::PopupApp::title(self);
 
-        new_center_popup_window(&truncate_text(&window_title, popup_content_width))
+        new_center_popup_window(&truncate_text(ctx, &window_title, popup_content_width))
             .max_size(popup_size)
             .min_size(popup_size)
             .open(&mut keep_open)

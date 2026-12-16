@@ -46,6 +46,22 @@ pub struct Layout {
     pub preview: Option<f32>,
 }
 
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct FontConfig {
+    pub zoom: Option<f32>,
+}
+
+/// Number of context rows kept visible on both sides of the selected row
+/// during keyboard navigation, vim `'scrolloff'` style.
+pub const DEFAULT_SCROLLOFF: usize = 3;
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct NavigationConfig {
+    /// Number of context rows to keep visible on both sides of the selected
+    /// row when navigating with the keyboard, vim `'scrolloff'` style.
+    pub scrolloff: Option<usize>,
+}
+
 #[derive(Deserialize, Serialize, Default, Debug)]
 pub struct Config {
     pub theme: Option<String>,
@@ -53,6 +69,8 @@ pub struct Config {
     pub shortcuts: Option<shortcuts::Shortcuts>,
     pub custom_themes: Option<Vec<Theme>>,
     pub layout: Option<Layout>,
+    pub font: Option<FontConfig>,
+    pub navigation: Option<NavigationConfig>,
 }
 
 impl Config {
@@ -63,7 +81,20 @@ impl Config {
             shortcuts: None,
             custom_themes: None,
             layout: None,
+            font: None,
+            navigation: None,
         }
+    }
+
+    /// Number of context rows kept visible on both sides of the selected row
+    /// during keyboard navigation, vim `'scrolloff'` style. Falls back to
+    /// [`DEFAULT_SCROLLOFF`] when the `[navigation]` section does not
+    /// configure it, while an explicit `scrolloff = 0` is preserved.
+    pub fn scrolloff(&self) -> usize {
+        self.navigation
+            .as_ref()
+            .and_then(|navigation| navigation.scrolloff)
+            .unwrap_or(DEFAULT_SCROLLOFF)
     }
 }
 
@@ -163,6 +194,16 @@ pub fn load_config_with_override(
     {
         return Err(ConfigError::ValueError(
             "Invalid preview panel ratio".to_string(),
+            config_path,
+        ));
+    }
+
+    if let Some(font) = &user_config.font
+        && let Some(zoom) = font.zoom
+        && !(0.1..=5.0).contains(&zoom)
+    {
+        return Err(ConfigError::ValueError(
+            "Invalid font zoom, must be between 0.1 and 5.0".to_string(),
             config_path,
         ));
     }

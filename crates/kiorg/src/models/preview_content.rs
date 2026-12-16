@@ -33,6 +33,12 @@ pub mod metadata {
     pub const PDF_TRAPPED: &str = "Trapped";
     pub const PDF_CREATION_DATE: &str = "CreationDate";
     pub const PDF_MOD_DATE: &str = "ModDate";
+
+    // Mesh metadata (STL, 3MF, STEP)
+    pub const MESH_FORMAT: &str = "Format";
+    pub const MESH_TRIANGLES: &str = "Triangles";
+    pub const MESH_VERTICES: &str = "Vertices";
+    pub const MESH_BOUNDING_BOX: &str = "Bounding Box";
 }
 
 /// Type alias for the async preview content receiver
@@ -107,7 +113,7 @@ impl PdfMeta {
 
     #[inline]
     pub fn page_input_id(&self) -> egui::Id {
-        egui::Id::new(format!("pdf_page_input_{}", &self.file_id))
+        egui::Id::new(format!("pdf_page_input_{}", self.file_id))
     }
 }
 
@@ -324,6 +330,98 @@ impl ImageMeta {
             _texture_handle: None, // No texture handle for URI-based images
         }
     }
+
+    /// Returns true if the loaded texture was downscaled below `available_width`
+    /// while the original image had higher resolution.
+    #[must_use]
+    pub fn is_undersized_for_width(&self, available_width: f32) -> bool {
+        let Some(tex) = &self._texture_handle else {
+            return false;
+        };
+        image_needs_reload(&self.metadata, tex.size()[0] as u32, available_width)
+    }
+}
+
+fn image_needs_reload(
+    metadata: &HashMap<String, String>,
+    width: u32,
+    available_width: f32,
+) -> bool {
+    // Allow a pixel of rounding when resizing to preserve the aspect ratio.
+    width.saturating_add(1) < available_width as u32
+        && metadata
+            .get(metadata::IMG_DIMENSIONS)
+            .and_then(|s| s.split('x').next())
+            .and_then(|w| w.parse::<u32>().ok())
+            .is_some_and(|original| original > width)
+}
+
+/// Packed GPU vertex for the shared wgpu mesh preview (28 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct MeshVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    /// Normalized sRGB-like RGBA albedo (`Rgba8Unorm` in wgpu).
+    pub color: [u8; 4],
+}
+
+/// Total triangle count of a loaded mesh file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriangleCount {
+    /// Exact total number of triangles in the source file.
+    Exact(usize),
+    /// Lower bound when tessellation stopped early at the preview cap.
+    AtLeast(usize),
+}
+
+/// Triangle mesh ready for the shared wgpu preview (STL, 3MF, STEP)
+#[derive(Clone)]
+pub struct MeshMeta {
+    /// File name shown as the preview title
+    pub title: String,
+    /// Path + mtime; GPU vertex cache and camera temp data both use this
+    pub file_id: std::sync::Arc<str>,
+    /// Source format label, e.g. "STL (Binary)"
+    pub format: String,
+    /// Total triangles in the file (exact or lower bound when stopped early)
+    pub triangle_count: TriangleCount,
+    /// Original axis-aligned size before normalization
+    pub extents: [f64; 3],
+    /// Unit of `extents` when the format records one (3MF), e.g. "mm"
+    pub unit: Option<&'static str>,
+    /// Packed vertices uploaded to the GPU (3 per displayed triangle)
+    pub vertices: std::sync::Arc<Vec<MeshVertex>>,
+}
+
+impl MeshMeta {
+    #[must_use]
+    pub fn displayed_triangles(&self) -> usize {
+        self.vertices.len() / 3
+    }
+
+    #[must_use]
+    pub fn is_truncated(&self) -> bool {
+        match self.triangle_count {
+            TriangleCount::Exact(total) => total > self.displayed_triangles(),
+            TriangleCount::AtLeast(_) => true,
+        }
+    }
+}
+
+impl std::fmt::Debug for MeshMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MeshMeta")
+            .field("title", &self.title)
+            .field("file_id", &self.file_id)
+            .field("format", &self.format)
+            .field("triangle_count", &self.triangle_count)
+            .field("displayed_triangles", &self.displayed_triangles())
+            .field("extents", &self.extents)
+            .field("unit", &self.unit)
+            .field("vertex_count", &self.vertices.len())
+            .finish()
+    }
 }
 
 /// Represents different types of preview content that can be displayed in the right panel
@@ -331,11 +429,8 @@ impl ImageMeta {
 pub enum PreviewContent {
     /// Text content to be displayed
     Text(String),
-    /// Syntax highlighted text content with language specification
-    HighlightedCode {
-        content: String,
-        language: &'static str,
-    },
+    /// Pre-computed syntax highlighted code layout job
+    HighlightedCode(Arc<egui::text::LayoutJob>),
     /// Plugin-generated preview content
     PluginPreview { components: Vec<RenderedComponent> },
     /// Image content with metadata
@@ -352,6 +447,8 @@ pub enum PreviewContent {
     Ebook(EbookMeta),
     /// Directory content with a list of entries
     Directory(Vec<DirectoryEntry>),
+    /// Triangle mesh rendered with wgpu (STL, 3MF, STEP)
+    Mesh(MeshMeta),
     Loading {
         path: PathBuf,
         receiver: PreviewReceiver,
@@ -638,6 +735,25 @@ pub struct CachedImageMeta {
     pub uri: Option<String>,
 }
 
+impl CachedImageMeta {
+    /// Returns true if the cached image was downscaled below `available_width`
+    /// while the original image had higher resolution.
+    #[must_use]
+    pub fn is_undersized_for_width(&self, available_width: f32) -> bool {
+        let Some(bytes) = self.cache_bytes.as_deref() else {
+            return false;
+        };
+        let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
+        else {
+            return false;
+        };
+        let Ok((cached_width, _)) = reader.into_dimensions() else {
+            return false;
+        };
+        image_needs_reload(&self.metadata, cached_width, available_width)
+    }
+}
+
 #[derive(Archive, Deserialize, Serialize, CheckBytes)]
 pub struct CachedRenderedImageComponent {
     pub uid: String,
@@ -884,5 +1000,58 @@ impl CachedPreviewContent {
                 Ok(PreviewContent::Ebook(ebook_meta))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_cached_image(
+        cached_w: u32,
+        cached_h: u32,
+        orig_w: u32,
+        orig_h: u32,
+    ) -> CachedImageMeta {
+        let img = image::RgbaImage::new(cached_w, cached_h);
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+
+        let mut meta = HashMap::new();
+        meta.insert(
+            metadata::IMG_DIMENSIONS.to_string(),
+            format!("{orig_w}x{orig_h} pixels"),
+        );
+
+        CachedImageMeta {
+            title: "test.png".to_string(),
+            metadata: meta,
+            exif_data: None,
+            cache_bytes: Some(png_bytes),
+            uri: None,
+        }
+    }
+
+    #[test]
+    fn test_cached_image_undersized_detection() {
+        // Cached at 300px from a 1000px original: undersized for a 600px viewport, OK for 300px
+        let downscaled = make_cached_image(300, 200, 1000, 667);
+        assert!(downscaled.is_undersized_for_width(600.0));
+        assert!(!downscaled.is_undersized_for_width(300.0));
+        assert!(!downscaled.is_undersized_for_width(200.0));
+
+        // 1px rounding difference (e.g., 599px cached for a 600px viewport) should still hit cache
+        let rounded = make_cached_image(599, 337, 1920, 1080);
+        assert!(!rounded.is_undersized_for_width(600.0));
+        assert!(rounded.is_undersized_for_width(601.0));
+
+        // Cached at original 200px: never undersized even for a 600px viewport
+        let full_res_small = make_cached_image(200, 200, 200, 200);
+        assert!(!full_res_small.is_undersized_for_width(600.0));
     }
 }

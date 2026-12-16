@@ -91,6 +91,14 @@ impl Toasts {
         self.toasts.len()
     }
 
+    /// Text of each toast, oldest first.
+    pub fn captions(&self) -> Vec<String> {
+        self.toasts
+            .iter()
+            .map(|toast| toast.caption.text().to_string())
+            .collect()
+    }
+
     /// Returns `true` if there are no toast items.
     pub fn is_empty(&self) -> bool {
         self.toasts.is_empty()
@@ -387,7 +395,7 @@ impl Toasts {
                         rect.min + vec2(0., toast.height),
                         rect.max - vec2((1. - (current / initial)) * toast.width, 0.),
                     ],
-                    Stroke::new(4., visuals.fg_stroke.color),
+                    Stroke::new(4.0_f32, visuals.fg_stroke.color),
                 );
             }
 

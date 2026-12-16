@@ -233,15 +233,24 @@ impl Point {
                 harness.step();
             }
 
-            // Wait for preview content to finish loading
-            wait_for_condition(|| {
-                harness.step();
-                // Check if preview content is no longer loading
-                !matches!(
-                    &harness.state().preview_content,
-                    Some(PreviewContent::Loading { .. })
-                )
-            });
+            // Wait for preview content to finish loading. PDF rendering is the slow
+            // case in this loop, so use the same three second floor as the PDF tests.
+            let loaded = wait_for_condition_with_timeout(
+                || {
+                    harness.step();
+                    // Check if preview content is no longer loading
+                    !matches!(
+                        &harness.state().preview_content,
+                        Some(PreviewContent::Loading { .. })
+                    )
+                },
+                std::time::Duration::from_secs(3),
+            );
+            assert!(
+                loaded,
+                "preview should finish loading, got {:?}",
+                harness.state().preview_content
+            );
             harness.step();
             harness.step();
             harness.step();
