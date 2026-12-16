@@ -100,6 +100,32 @@ pub fn parse_desktop_exec(exec: &str, file: &Path) -> Option<(OsString, Vec<OsSt
     Some((program, parts.collect()))
 }
 
+/// Launches `exec` — a desktop entry `Exec=` value (e.g. `"zathura %U"`) or
+/// a user-typed Open With command — against `file`.
+///
+/// The value is tokenized with [`parse_desktop_exec`] so quoting, arguments
+/// and field codes are honored, then spawned directly. The child is reaped
+/// when it exits so it doesn't linger as a zombie; failures are returned as
+/// user-facing messages naming the command that failed.
+pub fn spawn_desktop_exec(exec: &str, file: &Path) -> Result<(), String> {
+    let Some((program, args)) = parse_desktop_exec(exec, file) else {
+        return Err(format!("No executable found in: {exec}"));
+    };
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("Failed to open file with '{exec}': {e}"))?;
+    // Reap the child when it exits so it doesn't linger as a zombie. If the
+    // OS refuses to create the thread, skip reaping instead of panicking;
+    // the child is then reaped when kiorg exits.
+    let _ = std::thread::Builder::new()
+        .name("kiorg-open-reaper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
 #[cfg(any(test, feature = "testing"))]
 pub mod mock_open {
     use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -338,5 +364,28 @@ mod tests {
         // Empty / whitespace only.
         assert_eq!(parse_desktop_exec("", f()), None);
         assert_eq!(parse_desktop_exec("   ", f()), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_spawn_desktop_exec_launches_the_parsed_program() {
+        // `true` ignores its operands and exits 0; the field code and extra
+        // argument prove the exec string went through parse_desktop_exec —
+        // passing the whole string to Command::new verbatim would fail
+        // with ENOENT. The file does not need to exist.
+        spawn_desktop_exec("true --ignored %f", Path::new("/tmp/no-such-file.txt"))
+            .expect("spawning the parsed program must succeed");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_spawn_desktop_exec_reports_missing_program() {
+        let err = spawn_desktop_exec(
+            "kiorg-definitely-missing-xyz %U",
+            Path::new("/tmp/no-such-file.txt"),
+        )
+        .expect_err("spawning a missing program must fail");
+        assert!(err.contains("kiorg-definitely-missing-xyz"));
+        assert!(err.contains("No such file or directory"));
     }
 }
