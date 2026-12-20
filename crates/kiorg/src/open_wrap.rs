@@ -101,30 +101,24 @@ pub fn parse_desktop_exec(exec: &str, file: &Path) -> Option<(OsString, Vec<OsSt
 }
 
 /// Launches `exec` — a desktop entry `Exec=` value (e.g. `"zathura %U"`) or
-/// a user-typed Open With command — against `file`.
-///
-/// The value is tokenized with [`parse_desktop_exec`] so quoting, arguments
-/// and field codes are honored, then spawned directly with its standard
-/// streams detached from kiorg's. The child is reaped when it exits so it
-/// doesn't linger as a zombie; failures are returned as user-facing
-/// messages naming the command that failed.
+/// a user-typed Open With command — against `file`, detached from kiorg's
+/// streams.
 pub fn spawn_desktop_exec(exec: &str, file: &Path) -> Result<(), String> {
     let Some((program, args)) = parse_desktop_exec(exec, file) else {
         return Err(format!("No executable found in: {exec}"));
     };
     let mut child = std::process::Command::new(program)
         .args(args)
-        // Isolate the handler's streams: it must not read kiorg's stdin or
-        // write into kiorg's terminal or redirected output.
+        // The handler must not read kiorg's stdin or write into its
+        // terminal.
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("Failed to open file with '{exec}': {e}"))?;
-    // Reap the child when it exits so it doesn't linger as a zombie. The
-    // child is handed to the reaper thread through a channel so that, if
-    // the OS refuses to create the thread, it can still be reaped here by
-    // waiting — this function already runs on a background worker thread.
+    // The channel keeps ownership of the child recoverable: if the reaper
+    // thread cannot be created, we still hold it here and can wait inline
+    // (we already run on a background worker thread).
     let (tx, rx) = std::sync::mpsc::channel::<std::process::Child>();
     let reaper = std::thread::Builder::new()
         .name("kiorg-open-reaper".to_string())
@@ -138,8 +132,6 @@ pub fn spawn_desktop_exec(exec: &str, file: &Path) -> Result<(), String> {
             let _ = tx.send(child);
         }
         Err(_) => {
-            // The reaper thread could not be created; block and reap the
-            // child here instead of returning without waiting.
             let _ = child.wait();
         }
     }
@@ -389,10 +381,8 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn test_spawn_desktop_exec_launches_the_parsed_program() {
-        // `true` ignores its operands and exits 0; the field code and extra
-        // argument prove the exec string went through parse_desktop_exec —
-        // passing the whole string to Command::new verbatim would fail
-        // with ENOENT. The file does not need to exist.
+        // The operands and the field code only succeed when the exec string
+        // is parsed; a verbatim Command::new would fail with ENOENT.
         spawn_desktop_exec("true --ignored %f", Path::new("/tmp/no-such-file.txt"))
             .expect("spawning the parsed program must succeed");
     }

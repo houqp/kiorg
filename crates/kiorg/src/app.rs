@@ -1029,13 +1029,10 @@ impl Kiorg {
 
     /// Open a file with a custom command
     ///
-    /// On Linux production builds the command comes from the Open With
-    /// popup, whose entries carry desktop `Exec=` values ("zathura %U")
-    /// rather than bare program names, so it is expanded and spawned
-    /// directly like the default-open path above. Other platforms resolve
-    /// `AppInfo.path` to a bundle/executable path that `open::with` knows
-    /// how to launch, and testing builds observe calls through the
-    /// `open_wrap` mocks.
+    /// Open With entries carry desktop `Exec=` values ("zathura %U"), which
+    /// only Linux production builds expand and spawn directly: elsewhere
+    /// `AppInfo.path` is a bundle/executable path that `open::with` can
+    /// launch, and testing builds assert through the `open_wrap` mocks.
     pub fn open_file_with_command(&mut self, path: PathBuf, command: String) {
         let path_clone = path.clone();
         let command_clone = command.clone();
