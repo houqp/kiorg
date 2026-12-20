@@ -14,7 +14,9 @@ use crate::config::{self, LEFT_PANEL_RATIO, PREVIEW_PANEL_RATIO, colors::AppColo
 use crate::input;
 use crate::models::preview_content::PreviewContent;
 use crate::models::tab::{TabManager, TabManagerState};
-use crate::open_wrap::{open_that, open_with, parse_desktop_exec};
+#[cfg(any(test, feature = "testing", not(target_os = "linux")))]
+use crate::open_wrap::open_with;
+use crate::open_wrap::{open_that, spawn_desktop_exec};
 use crate::ui::egui_notify::Toasts;
 use crate::ui::popup::delete::DeleteConfirmResult;
 use crate::ui::popup::{
@@ -1019,38 +1021,31 @@ impl Kiorg {
                 // Tokenize the desktop entry Exec value with quote awareness;
                 // file field codes (%f, %F, %u, %U) expand to the opened file
                 // at their original position.
-                let Some((program, args)) = parse_desktop_exec(&app.path, &path_clone) else {
-                    return Err(format!(
-                        "No executable found in desktop entry: {}",
-                        app.path
-                    ));
-                };
-                let mut child = std::process::Command::new(program)
-                    .args(args)
-                    .spawn()
-                    .map_err(|e| format!("Failed to open file with '{}': {e}", app.name))?;
-                // Reap the child when it exits so it doesn't linger as a
-                // zombie. If the OS refuses to create the thread, skip
-                // reaping instead of panicking; the child is then reaped when
-                // kiorg exits.
-                let _ = std::thread::Builder::new()
-                    .name("kiorg-open-reaper".to_string())
-                    .spawn(move || {
-                        let _ = child.wait();
-                    });
-                return Ok(());
+                return spawn_desktop_exec(&app.path, &path_clone);
             }
             open_that(&path_clone).map_err(|e| format!("Failed to open file: {e}"))
         });
     }
 
     /// Open a file with a custom command
+    ///
+    /// Open With entries carry desktop `Exec=` values ("zathura %U"), which
+    /// only Linux production builds expand and spawn directly: elsewhere
+    /// `AppInfo.path` is a bundle/executable path that `open::with` can
+    /// launch, and testing builds assert through the `open_wrap` mocks.
     pub fn open_file_with_command(&mut self, path: PathBuf, command: String) {
         let path_clone = path.clone();
         let command_clone = command.clone();
         self.open_file_internal(path, move || {
-            open_with(&path_clone, &command_clone)
-                .map_err(|e| format!("Failed to open file with '{command_clone}': {e}"))
+            #[cfg(any(test, feature = "testing", not(target_os = "linux")))]
+            {
+                open_with(&path_clone, &command_clone)
+                    .map_err(|e| format!("Failed to open file with '{command_clone}': {e}"))
+            }
+            #[cfg(all(target_os = "linux", not(any(test, feature = "testing"))))]
+            {
+                spawn_desktop_exec(&command_clone, &path_clone)
+            }
         });
     }
 
