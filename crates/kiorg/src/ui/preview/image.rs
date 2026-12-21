@@ -213,7 +213,7 @@ pub fn read_image_with_metadata(
     }
 
     // Try to get format-specific information
-    let skip_cache = if let Some(format) = img_format {
+    if let Some(format) = img_format {
         let name = match format {
             ImageFormat::Jpeg => "JPEG".to_string(),
             ImageFormat::Png => "PNG".to_string(),
@@ -264,17 +264,7 @@ pub fn read_image_with_metadata(
             // Skip cache saving for GIF as requested
             return Ok(meta);
         }
-
-        // Create cache bytes from ORIGINAL image ONLY if it's not already an
-        // optimized format
-        match format {
-            image::ImageFormat::Png | image::ImageFormat::WebP => Some(true),
-            _ => Some(false),
-        }
-    } else {
-        None
     }
-    .unwrap_or(false);
 
     let mut img = match super::path_to_ext_info(&entry.path).as_str() {
         "heic" | "heif" => decode_heif(&entry.path)?,
@@ -285,10 +275,10 @@ pub fn read_image_with_metadata(
     img.apply_orientation(orientation);
 
     // Extract basic image information
-    let dimensions = img.dimensions();
+    let orig_dimensions = img.dimensions();
     metadata.insert(
         metadata::IMG_DIMENSIONS.to_string(),
-        format!("{}x{} pixels", dimensions.0, dimensions.1),
+        format!("{}x{} pixels", orig_dimensions.0, orig_dimensions.1),
     );
 
     let texture_id = format!("image_{}", entry.path.display());
@@ -349,13 +339,18 @@ pub fn read_image_with_metadata(
 
     // Convert the image to RGBA8 format for egui
     let rgba8_img = img.to_rgba8();
-    let dimensions = rgba8_img.dimensions();
-    let size = [dimensions.0 as _, dimensions.1 as _];
+    let resized_dimensions = rgba8_img.dimensions();
+    let size = [resized_dimensions.0 as _, resized_dimensions.1 as _];
     let pixels = rgba8_img.as_flat_samples();
     let color_image = egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_slice());
     let texture = ctx.load_texture(texture_id, color_image, egui::TextureOptions::default());
 
-    if !skip_cache {
+    // Only cache PNG/WebP on disk when downscaling cuts width by at least 2x (>=4x fewer pixels).
+    let should_cache = !matches!(img_format, Some(ImageFormat::Png | ImageFormat::WebP))
+        || (resized_dimensions.0 > 0
+            && orig_dimensions.0 >= resized_dimensions.0.saturating_mul(2));
+
+    if should_cache {
         let title_clone = title.clone();
         let metadata_clone = metadata.clone();
         let exif_data_clone = exif_data.clone();
