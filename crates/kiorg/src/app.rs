@@ -171,6 +171,9 @@ pub struct Kiorg {
     pub prev_path: Option<PathBuf>, // Previous path for selection preservation
     pub cached_preview_path: Option<PathBuf>,
     pub preview_content: Option<PreviewContent>,
+    pub(crate) pending_preview: Option<crate::ui::preview::loading::PendingPreview>,
+    pub(crate) last_preview_dispatch: Option<std::time::Instant>,
+    pub(crate) next_preview_run_after: Option<std::time::Instant>,
     // fields that get reset after changing directories
     // TODO: will it crash the app if large amount of entries are deleted in the same dir?
     pub scroll_range: Option<std::ops::Range<usize>>,
@@ -368,6 +371,9 @@ impl Kiorg {
             prev_path: None,
             cached_preview_path: None,
             preview_content: None,
+            pending_preview: None,
+            last_preview_dispatch: None,
+            next_preview_run_after: None,
             scroll_range: None,
             scroll_state: None,
             show_popup: None,
@@ -609,6 +615,7 @@ impl Kiorg {
         // Always ensure selection is visible and invalidate preview cache
         self.ensure_selected_visible = true;
         self.cached_preview_path = None; // Invalidate preview cache
+        self.pending_preview = None;
 
         if let Some(rename) = &self.inline_rename {
             let tab = self.tab_manager.current_tab_mut();
@@ -1247,6 +1254,7 @@ impl eframe::App for Kiorg {
             preview::update_selected_cache(self, ui);
             self.selection_changed = false; // Reset flag after update
         }
+        preview::loading::poll_pending_preview(self, ui);
 
         terminal::draw(ui, self);
 
