@@ -114,6 +114,7 @@ impl FsChanges {
         use notify::EventKind;
         if event.need_rescan() {
             self.refresh_current = true;
+            self.refresh_parent = true;
         } else if matches!(
             event.kind,
             EventKind::Remove(_) | EventKind::Modify(_) | EventKind::Create(_)
@@ -533,12 +534,22 @@ impl Kiorg {
             changes.canonical = Some(current_watch.clone());
         }
         // Resolve the displayed parent independently: a symlink may point elsewhere.
+        let parent_watch = current_path.parent().map(watch_path);
         let mut desired = Vec::with_capacity(2);
         desired.push(current_watch.clone());
-        if let Some(parent_watch) = current_path.parent().map(watch_path)
-            && parent_watch != current_watch
+        if let Some(ref pw) = parent_watch
+            && pw != &current_watch
         {
-            desired.push(parent_watch);
+            desired.push(pw.clone());
+        }
+
+        // If the parent directory was not currently watched (e.g., after switching tabs),
+        // invalidate its cached listing so the upcoming refresh reloads it from disk.
+        if parent_watch
+            .as_ref()
+            .is_some_and(|pw| !self.watched_paths.contains(pw))
+        {
+            self.tab_manager.current_tab_mut().invalidate_parent_cache();
         }
 
         // Unwatch paths that are no longer the active directory or its parent
@@ -1219,6 +1230,9 @@ impl eframe::App for Kiorg {
             )
         };
         if current_changed {
+            if parent_changed {
+                self.tab_manager.current_tab_mut().invalidate_parent_cache();
+            }
             // Store the currently selected file path in prev_path for refresh_entries to handle
             self.prev_path = {
                 let tab = self.tab_manager.current_tab_ref();

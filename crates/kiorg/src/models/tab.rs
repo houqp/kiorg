@@ -44,6 +44,8 @@ pub struct Tab {
     path_to_index: std::collections::HashMap<PathBuf, usize>,
     // Cached filtered entries to avoid re-filtering on every draw
     cached_filtered_entries: Vec<usize>,
+    // Key of the last loaded parent directory listing: (parent_path, sort_column, sort_order, show_hidden)
+    parent_cache_key: Option<(PathBuf, SortColumn, SortOrder, bool)>,
 }
 
 // Private helper function for sorting DirEntry slices
@@ -116,6 +118,7 @@ impl Tab {
             action_history,
             path_to_index: std::collections::HashMap::new(),
             cached_filtered_entries: Vec::new(),
+            parent_cache_key: None,
         };
         // Add the initial path to history
         tab.add_to_history(path);
@@ -151,10 +154,15 @@ impl Tab {
             action_history,
             path_to_index: std::collections::HashMap::new(),
             cached_filtered_entries: Vec::new(),
+            parent_cache_key: None,
         };
         // Add the initial path to history
         tab.add_to_history(path);
         tab
+    }
+
+    pub fn invalidate_parent_cache(&mut self) {
+        self.parent_cache_key = None;
     }
 
     // Add a path to the history
@@ -380,8 +388,9 @@ impl Tab {
     }
 }
 
-fn read_dir_entries(path: &std::path::Path, show_hidden: bool) -> Vec<DirEntry> {
-    if let Ok(read_dir) = std::fs::read_dir(path) {
+fn read_dir_entries(path: &std::path::Path, show_hidden: bool) -> Option<Vec<DirEntry>> {
+    let read_dir = std::fs::read_dir(path).ok()?;
+    Some(
         read_dir
             .filter_map(|entry| {
                 let entry = entry.ok()?;
@@ -439,10 +448,8 @@ fn read_dir_entries(path: &std::path::Path, show_hidden: bool) -> Vec<DirEntry> 
                     size,
                 ))
             })
-            .collect()
-    } else {
-        Vec::new()
-    }
+            .collect(),
+    )
 }
 
 // TabManagerState is the minimal state that gets serialized/deserialized
@@ -526,9 +533,10 @@ impl TabManager {
         self.current_tab_index = self.tabs.len() - 1;
     }
 
-    pub const fn switch_to_tab(&mut self, index: usize) {
-        if index < self.tabs.len() {
+    pub fn switch_to_tab(&mut self, index: usize) {
+        if index < self.tabs.len() && index != self.current_tab_index {
             self.current_tab_index = index;
+            self.tabs[self.current_tab_index].invalidate_parent_cache();
         }
     }
 
@@ -539,6 +547,7 @@ impl TabManager {
             if self.current_tab_index >= self.tabs.len() {
                 self.current_tab_index = self.tabs.len() - 1;
             }
+            self.tabs[self.current_tab_index].invalidate_parent_cache();
             return true;
         }
         // Do nothing if it's the last tab
@@ -629,8 +638,10 @@ impl TabManager {
         tab.parent_selected_index = 0;
 
         if let Some(parent) = current_path.parent() {
-            tab.parent_entries = read_dir_entries(parent, show_hidden);
+            tab.parent_entries = read_dir_entries(parent, show_hidden).unwrap_or_default();
             sort_entries_by(&mut tab.parent_entries, sort_column, sort_order);
+            tab.parent_cache_key =
+                Some((parent.to_path_buf(), sort_column, sort_order, show_hidden));
 
             if let Some(pos) = tab
                 .parent_entries
@@ -639,22 +650,57 @@ impl TabManager {
             {
                 tab.parent_selected_index = pos;
             }
+        } else {
+            tab.parent_cache_key = None;
         }
     }
 
     pub fn refresh_entries(&mut self) {
-        self.refresh_parent_entries();
-
         // Store sort settings before borrowing self mutably
         let sort_column = self.sort_column;
         let sort_order = self.sort_order;
         let show_hidden = self.show_hidden;
 
+        let current_path = self.current_tab_ref().current_path.clone();
+        let current_entries = read_dir_entries(&current_path, show_hidden);
+
+        let needs_parent_refresh = {
+            let tab = self.current_tab_ref();
+            let desired_key = current_path
+                .parent()
+                .map(|p| (p.to_path_buf(), sort_column, sort_order, show_hidden));
+            tab.parent_cache_key != desired_key
+                || (desired_key.is_some() && tab.parent_entries.is_empty())
+                || current_entries.is_none()
+        };
+        if needs_parent_refresh {
+            self.refresh_parent_entries();
+        } else {
+            let tab = self.current_tab_mut();
+            if sort_column == SortColumn::Modified
+                && let Some(entry) = tab
+                    .parent_entries
+                    .iter_mut()
+                    .find(|e| e.meta.path == current_path)
+                && let Ok(modified) =
+                    std::fs::symlink_metadata(&current_path).and_then(|m| m.modified())
+                && entry.meta.modified != modified
+            {
+                entry.meta.modified = modified;
+                entry.formatted_modified.take();
+                sort_entries_by(&mut tab.parent_entries, sort_column, sort_order);
+            }
+            tab.parent_selected_index = tab
+                .parent_entries
+                .iter()
+                .position(|e| e.meta.path == current_path)
+                .unwrap_or(0);
+        }
+
         let tab = self.current_tab_mut();
-        let current_path = tab.current_path.clone();
 
         // --- Start: Current Directory Logic ---
-        tab.entries = read_dir_entries(&current_path, show_hidden); // Read entries for the current path
+        tab.entries = current_entries.unwrap_or_default();
         // Sort entries using the global sort settings
         sort_entries_by(&mut tab.entries, sort_column, sort_order);
         refresh_path_to_index(tab);
