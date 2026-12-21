@@ -429,7 +429,10 @@ pub enum PreviewContent {
     /// Text content to be displayed
     Text(String),
     /// Pre-computed syntax highlighted code layout job
-    HighlightedCode(Arc<egui::text::LayoutJob>),
+    HighlightedCode {
+        job: Arc<egui::text::LayoutJob>,
+        truncated: bool,
+    },
     /// Plugin-generated preview content
     PluginPreview { components: Vec<RenderedComponent> },
     /// Image content with metadata
