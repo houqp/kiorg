@@ -16,14 +16,15 @@ fn snapshot(harness: &mut ui_test_helpers::TestHarness) -> kiorg::app::ScrollSna
         .expect("scroll geometry should be captured every frame")
 }
 
-/// Step the app until the scroll geometry stops moving (egui animates scroll
-/// offsets over a few frames), then return the settled snapshot.
+/// Step the app until the scroll geometry and egui's smooth-scroll inertia
+/// stop moving, then return the settled snapshot.
 fn settle(harness: &mut ui_test_helpers::TestHarness) -> kiorg::app::ScrollSnapshot {
     let mut last = snapshot(harness);
-    for _ in 0..12 {
+    for _ in 0..20 {
         harness.step();
         let current = snapshot(harness);
-        let stable = (current.offset_y - last.offset_y).abs() < 0.05;
+        let smooth_delta = harness.ctx.input(|i| i.smooth_scroll_delta.y.abs());
+        let stable = (current.offset_y - last.offset_y).abs() < 0.05 && smooth_delta < 0.05;
         last = current;
         if stable {
             break;
@@ -238,5 +239,130 @@ fn test_scrolloff_keeps_view_still_mid_list() {
     assert_eq!(
         snap.offset_y, 0.0,
         "selecting entry 20 should not scroll the view"
+    );
+}
+
+/// Sends a raw vertical wheel delta (negative scrolls toward the end of the
+/// list).
+fn wheel_by(harness: &mut ui_test_helpers::TestHarness, delta_y: f32) {
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(400.0, 400.0)));
+    harness.input_mut().events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, delta_y),
+        modifiers: egui::Modifiers::default(),
+        phase: egui::TouchPhase::Move,
+    });
+}
+
+#[test]
+fn test_scroll_snaps_to_end_when_last_row_partially_revealed() {
+    let temp_dir = tempdir().unwrap();
+    create_directories(&temp_dir);
+    let mut harness = TestHarnessBuilder::new().with_temp_dir(&temp_dir).build();
+
+    let initial = snapshot(&mut harness);
+    assert_eq!(initial.offset_y, 0.0, "list should start unscrolled");
+    let max_offset = initial.content_height - initial.viewport_height;
+    assert!(max_offset > 0.0, "list should overflow the viewport");
+
+    // Scroll to 10pt short of the end (last row half-revealed): must snap flush
+    // to the end rather than resting with a clipped final row.
+    wheel_by(&mut harness, -(max_offset - 10.0));
+    let settled = settle(&mut harness);
+    assert!(
+        (settled.offset_y - max_offset).abs() < 0.5,
+        "scroll should settle at the end, got {} (max {max_offset})",
+        settled.offset_y
+    );
+}
+
+#[test]
+fn test_scroll_does_not_snap_when_more_than_a_row_remains() {
+    let temp_dir = tempdir().unwrap();
+    create_directories(&temp_dir);
+    let mut harness = TestHarnessBuilder::new().with_temp_dir(&temp_dir).build();
+
+    let initial = snapshot(&mut harness);
+    let max_offset = initial.content_height - initial.viewport_height;
+
+    let target = max_offset - 40.0;
+    wheel_by(&mut harness, -target);
+    let settled = settle(&mut harness);
+    assert!(
+        (settled.offset_y - target).abs() < 2.0,
+        "mid-list scroll must not snap, got {} (expected {target})",
+        settled.offset_y
+    );
+}
+
+#[test]
+fn test_repeated_upward_deltas_escape_the_end_snap() {
+    let temp_dir = tempdir().unwrap();
+    create_directories(&temp_dir);
+    let mut harness = TestHarnessBuilder::new().with_temp_dir(&temp_dir).build();
+
+    let initial = snapshot(&mut harness);
+    let max_offset = initial.content_height - initial.viewport_height;
+
+    wheel_by(&mut harness, -max_offset);
+    let settled = settle(&mut harness);
+    assert!(
+        (settled.offset_y - max_offset).abs() < 0.5,
+        "expected to reach the end, got {} (max {max_offset})",
+        settled.offset_y
+    );
+
+    let delta = 5.0;
+    let nudge_steps = 5;
+    for _ in 0..nudge_steps {
+        wheel_by(&mut harness, delta);
+        settle(&mut harness);
+    }
+
+    let escaped = snapshot(&mut harness).offset_y;
+    let expected = max_offset - delta * nudge_steps as f32;
+    assert!(
+        escaped < max_offset - 20.0,
+        "upward nudges must escape the end snap, got {escaped} (max {max_offset})"
+    );
+    assert!(
+        (escaped - expected).abs() < 6.0,
+        "upward nudges should accumulate, got {escaped} (expected ~{expected})"
+    );
+}
+
+#[test]
+fn test_immediate_upward_reversal_after_snap_does_not_pull_back() {
+    let temp_dir = tempdir().unwrap();
+    create_directories(&temp_dir);
+    let mut harness = TestHarnessBuilder::new().with_temp_dir(&temp_dir).build();
+
+    let initial = snapshot(&mut harness);
+    let max_offset = initial.content_height - initial.viewport_height;
+
+    // Position 24pt from the end (outside the 20pt snap window).
+    wheel_by(&mut harness, -(max_offset - 24.0));
+    let before = settle(&mut harness);
+    assert!(
+        (max_offset - before.offset_y - 24.0).abs() < 2.0,
+        "expected to start ~24pt from end, got remainder {}",
+        max_offset - before.offset_y
+    );
+
+    // Small downward nudge enters the snap window, immediately followed by an
+    // upward nudge on the very next frame without settling in between.
+    wheel_by(&mut harness, -5.0);
+    harness.step();
+    wheel_by(&mut harness, 5.0);
+    harness.step();
+
+    let settled = settle(&mut harness);
+    assert!(
+        (settled.offset_y - (max_offset - 5.0)).abs() < 1.0,
+        "immediate upward reversal should stay at max_offset - 5, got {} (max {max_offset})",
+        settled.offset_y
     );
 }
