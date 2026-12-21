@@ -1001,7 +1001,8 @@ pub mod shortcuts_helpers {
     pub fn get_shortcut_display(shortcuts: &Shortcuts, action: ShortcutAction) -> Vec<String> {
         let action_shortcuts = shortcuts
             .get(&action)
-            .map_or_else(|| &[], std::vec::Vec::as_slice);
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         if action_shortcuts.is_empty() {
             return vec![String::from("Not assigned")];
         }
