@@ -75,10 +75,10 @@ pub fn read_zip_entries(entry: DirEntryMeta) -> Result<Vec<ZipEntry>, String> {
     // Create a vector to store the entries
     let mut entries = Vec::new();
 
-    // Process each file in the archive
+    // Process each file in the archive using raw headers to avoid decompressor setup
     for i in 0..archive.len() {
         let file = archive
-            .by_index(i)
+            .by_index_raw(i)
             .map_err(|e| format!("Failed to read zip entry: {e}"))?;
 
         let size = file.size();
