@@ -91,17 +91,6 @@ pub struct RenderedPdfPage {
     pub height: i32,
 }
 
-/// Render a specific PDF page as an egui `ImageSource`
-#[inline]
-pub fn render_pdf_page_low_dpi(
-    doc: &PdfDocument,
-    page_number: isize,
-    file_id: Option<&str>,
-    ctx: &egui::Context,
-) -> Result<RenderedPdfPage, String> {
-    render_pdf_page_with_dpi(doc, page_number, file_id, 150.0, ctx) // Use 150 DPI for regular preview
-}
-
 /// Render a specific PDF page as an egui `ImageSource` with high DPI for popup view
 #[inline]
 pub fn render_pdf_page_high_dpi(
@@ -110,53 +99,77 @@ pub fn render_pdf_page_high_dpi(
     file_id: Option<&str>,
     ctx: &egui::Context,
 ) -> Result<RenderedPdfPage, String> {
-    render_pdf_page_with_dpi(doc, page_number, file_id, 300.0, ctx) // Use 300 DPI for popup
+    let (pixel_data, width, height) = doc.render_page(page_number, 300.0)?;
+    Ok(upload_rendered_page(
+        pixel_data,
+        width,
+        height,
+        page_number,
+        file_id,
+        "dpi_300",
+        ctx,
+    ))
 }
 
-/// Render a specific PDF page as an egui `ImageSource` with configurable DPI
-fn render_pdf_page_with_dpi(
-    doc: &PdfDocument,
+fn upload_rendered_page(
+    pixel_data: Vec<u8>,
+    width: i32,
+    height: i32,
     page_number: isize,
     file_id: Option<&str>,
-    dpi: f32,
+    variant: &str,
     ctx: &egui::Context,
-) -> Result<RenderedPdfPage, String> {
-    let (pixel_data, width, height) = doc.render_page(page_number, dpi)?;
-
+) -> RenderedPdfPage {
     let color_image =
         ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &pixel_data);
 
     let texture_id_str = if let Some(id) = file_id {
-        format!("pdf_doc_{id}_page_{page_number}_dpi_{dpi}")
+        format!("pdf_doc_{id}_page_{page_number}_{variant}")
     } else {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        format!("pdf_doc_{now}_page_{page_number}_dpi_{dpi}")
+        format!("pdf_doc_{now}_page_{page_number}_{variant}")
     };
 
     let texture_handle = ctx.load_texture(texture_id_str, color_image, TextureOptions::LINEAR);
     let img_source = ImageSource::from(&texture_handle);
 
-    Ok(RenderedPdfPage {
+    RenderedPdfPage {
         img_source,
         texture_handle,
         pixel_data,
         width,
         height,
-    })
+    }
 }
 
-/// Render a PDF page and extract metadata
+/// Render a PDF page and extract metadata.
+/// `available_width` is in physical pixels (as returned by `calculate_right_panel_width`).
 pub fn extract_pdf_metadata(
     entry: DirEntryMeta,
     ctx: &egui::Context,
+    available_width: Option<f32>,
 ) -> Result<(PdfMeta, PdfDocument), String> {
     let path = &entry.path;
     let doc = PdfDocument::open(path)?;
     let file_id = path.to_string_lossy();
-    let rendered = render_pdf_page_low_dpi(&doc, 0, Some(&file_id), ctx)?;
+    let (pixel_data, width, height) = match available_width {
+        Some(target_px) if target_px > 0.0 => {
+            doc.render_page_for_width(0, target_px, 72.0, 150.0)?
+        }
+        _ => doc.render_page(0, 150.0)?,
+    };
+    let rendered = upload_rendered_page(
+        pixel_data,
+        width,
+        height,
+        0,
+        Some(&file_id),
+        &format!("w_{width}"),
+        ctx,
+    );
 
     // Extract metadata
     let mut metadata = std::collections::HashMap::new();

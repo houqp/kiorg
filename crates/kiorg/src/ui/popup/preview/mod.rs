@@ -98,7 +98,7 @@ pub fn handle_show_file_popup(app: &mut Kiorg, ctx: &egui::Context) {
             let (rx, cancel_sender) =
                 create_load_popup_meta_task(entry.meta.clone(), move |entry| {
                     let (mut meta, doc) =
-                        crate::ui::preview::pdf::extract_pdf_metadata(entry, &ctx_clone)?;
+                        crate::ui::preview::pdf::extract_pdf_metadata(entry, &ctx_clone, None)?;
                     let doc_arc = Arc::new(Mutex::new(doc));
                     // Upgrade to high DPI for the popup
                     {
@@ -122,9 +122,16 @@ pub fn handle_show_file_popup(app: &mut Kiorg, ctx: &egui::Context) {
         }
         crate::ui::preview::epub_extensions!() => {
             let path_buf = path.to_path_buf();
-            let (rx, cancel_sender) = create_load_popup_meta_task(entry.meta.clone(), |entry| {
-                crate::ui::preview::ebook::extract_ebook_metadata(entry)
-            });
+            let ctx_clone = ctx.clone();
+            let available_width = available_screen_width(ctx);
+            let (rx, cancel_sender) =
+                create_load_popup_meta_task(entry.meta.clone(), move |entry| {
+                    crate::ui::preview::ebook::extract_ebook_metadata(
+                        entry,
+                        &ctx_clone,
+                        Some(available_width),
+                    )
+                });
             app.show_popup = Some(PopupType::Ebook(Box::new(PopupApp::loading(
                 path_buf,
                 rx,

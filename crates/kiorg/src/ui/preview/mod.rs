@@ -298,14 +298,18 @@ pub fn update_selected_cache(app: &mut Kiorg, ctx: &egui::Context) {
             });
         }
         epub_extensions!() => {
+            let ctx_clone = ctx.clone();
+            let available_width = app.calculate_right_panel_width(ctx);
             loading::load_preview_async(app, entry.meta.clone(), move |entry| {
-                ebook::extract_ebook_metadata(entry).map(PreviewContent::Ebook)
+                ebook::extract_ebook_metadata(entry, &ctx_clone, Some(available_width))
+                    .map(PreviewContent::Ebook)
             });
         }
         pdf_extensions!() => {
             let ctx_clone = ctx.clone();
+            let available_width = app.calculate_right_panel_width(ctx);
             loading::load_preview_async(app, entry.meta.clone(), move |entry| {
-                pdf::extract_pdf_metadata(entry, &ctx_clone)
+                pdf::extract_pdf_metadata(entry, &ctx_clone, Some(available_width))
                     .map(|(meta, _)| PreviewContent::Pdf(meta))
             });
         }
