@@ -249,10 +249,10 @@ pub fn render(
         .striped(true)
         .show(ui, |ui| {
             for (key, value) in &video_meta.ffmpeg.key_metadata {
-                render_metadata_row(ui, key, value, colors);
+                super::render_metadata_row(ui, key, value, colors);
             }
             for (key, value) in &video_meta.ffmpeg.misc_metadata {
-                render_metadata_row(ui, key, value, colors);
+                super::render_metadata_row(ui, key, value, colors);
             }
         });
 
@@ -286,50 +286,50 @@ pub fn render(
                 .spacing([10.0, 6.0])
                 .striped(true)
                 .show(ui, |ui| {
-                    render_metadata_row(ui, "Format", &stream.format, colors);
+                    super::render_metadata_row(ui, "Format", &stream.format, colors);
                     if !stream.language.is_empty() && stream.language != "und" {
-                        render_metadata_row(ui, "Language", &stream.language, colors);
+                        super::render_metadata_row(ui, "Language", &stream.language, colors);
                     }
 
                     match &stream.kind {
                         StreamTypeMeta::Video(v) => {
-                            render_metadata_row(
+                            super::render_metadata_row(
                                 ui,
                                 "Dimensions",
                                 &format!("{}x{}", v.width, v.height),
                                 colors,
                             );
                             if !v.pix_fmt.is_empty() {
-                                render_metadata_row(ui, "Pixel Format", &v.pix_fmt, colors);
+                                super::render_metadata_row(ui, "Pixel Format", &v.pix_fmt, colors);
                             }
                             if v.fps > 0.0 {
-                                render_metadata_row(ui, "FPS", &format!("{:.2}", v.fps), colors);
+                                super::render_metadata_row(
+                                    ui,
+                                    "FPS",
+                                    &format!("{:.2}", v.fps),
+                                    colors,
+                                );
                             }
                         }
                         StreamTypeMeta::Audio(a) => {
-                            render_metadata_row(
+                            super::render_metadata_row(
                                 ui,
                                 "Sample Rate",
                                 &format!("{} Hz", a.sample_rate),
                                 colors,
                             );
-                            render_metadata_row(ui, "Channels", &a.channels.to_string(), colors);
+                            super::render_metadata_row(
+                                ui,
+                                "Channels",
+                                &a.channels.to_string(),
+                                colors,
+                            );
                         }
                         _ => {}
                     }
                 });
         }
     }
-}
-
-fn render_metadata_row(ui: &mut egui::Ui, key: &str, value: &str, colors: &AppColors) {
-    ui.with_layout(egui::Layout::left_to_right(egui::Align::LEFT), |ui| {
-        ui.set_min_width(super::METADATA_TBL_KEY_COL_W);
-        ui.set_max_width(super::METADATA_TBL_KEY_COL_W);
-        ui.add(egui::Label::new(RichText::new(key).color(colors.fg)).wrap());
-    });
-    ui.add(egui::Label::new(RichText::new(value).color(colors.fg)).wrap());
-    ui.end_row();
 }
 
 pub fn read_video_with_metadata(

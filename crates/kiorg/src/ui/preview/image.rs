@@ -58,13 +58,7 @@ pub fn render(
             // Display each metadata field in a table row
             for key in sorted_keys {
                 if let Some(value) = image_meta.metadata.get(key) {
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::LEFT), |ui| {
-                        ui.set_min_width(super::METADATA_TBL_KEY_COL_W);
-                        ui.set_max_width(super::METADATA_TBL_KEY_COL_W);
-                        ui.add(egui::Label::new(RichText::new(key).color(colors.fg)).wrap());
-                    });
-                    ui.add(egui::Label::new(RichText::new(value).color(colors.fg)).wrap());
-                    ui.end_row();
+                    super::render_metadata_row(ui, key, value, colors);
                 }
             }
         });
@@ -91,13 +85,7 @@ pub fn render(
                 // Display each EXIF field in a table row
                 for key in sorted_keys {
                     if let Some(value) = exif_data.get(key) {
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::LEFT), |ui| {
-                            ui.set_min_width(super::METADATA_TBL_KEY_COL_W);
-                            ui.set_max_width(super::METADATA_TBL_KEY_COL_W);
-                            ui.add(egui::Label::new(RichText::new(key).color(colors.fg)).wrap());
-                        });
-                        ui.add(egui::Label::new(RichText::new(value).color(colors.fg)).wrap());
-                        ui.end_row();
+                        super::render_metadata_row(ui, key, value, colors);
                     }
                 }
             });
@@ -342,10 +330,13 @@ pub fn read_image_with_metadata(
                 )
                 .is_ok()
             {
+                let (cached_w, cached_h) = img.dimensions();
                 let cached_content = CachedPreviewContent::Image(CachedImageMeta {
                     title: title_clone,
                     metadata: metadata_clone,
                     exif_data: exif_data_clone,
+                    width: cached_w,
+                    height: cached_h,
                     cache_bytes: Some(png_bytes),
                     uri: None,
                 });

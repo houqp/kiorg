@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
-use uuid::Uuid;
 
 pub mod metadata {
     // Video Metadata
@@ -731,6 +730,8 @@ pub struct CachedImageMeta {
     pub title: String,
     pub metadata: HashMap<String, String>,
     pub exif_data: Option<HashMap<String, String>>,
+    pub width: u32,
+    pub height: u32,
     pub cache_bytes: Option<Vec<u8>>,
     pub uri: Option<String>,
 }
@@ -740,17 +741,10 @@ impl CachedImageMeta {
     /// while the original image had higher resolution.
     #[must_use]
     pub fn is_undersized_for_width(&self, available_width: f32) -> bool {
-        let Some(bytes) = self.cache_bytes.as_deref() else {
+        if self.cache_bytes.is_none() || self.width == 0 {
             return false;
-        };
-        let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
-        else {
-            return false;
-        };
-        let Ok((cached_width, _)) = reader.into_dimensions() else {
-            return false;
-        };
-        image_needs_reload(&self.metadata, cached_width, available_width)
+        }
+        image_needs_reload(&self.metadata, self.width, available_width)
     }
 }
 
@@ -888,7 +882,11 @@ impl PreviewContent {
 }
 
 impl CachedPreviewContent {
-    pub fn try_into_preview_content(self, ctx: &egui::Context) -> Result<PreviewContent, String> {
+    pub fn try_into_preview_content(
+        self,
+        ctx: &egui::Context,
+        cache_key: &str,
+    ) -> Result<PreviewContent, String> {
         match self {
             Self::PluginPreview { components } => {
                 let mut rendered_components = Vec::with_capacity(components.len());
@@ -932,12 +930,8 @@ impl CachedPreviewContent {
                 } else if let Some(bytes) = meta.cache_bytes {
                     let dynamic_image =
                         image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
-                    let id = if let Some(uri) = &meta.uri {
-                        uri.clone()
-                    } else {
-                        Uuid::new_v4().to_string()
-                    };
-                    let (source, tex) = load_into_texture(ctx, dynamic_image, id);
+                    let (source, tex) =
+                        load_into_texture(ctx, dynamic_image, format!("cached_image_{cache_key}"));
                     (egui::Image::new(source), Some(tex))
                 } else {
                     return Err("Missing cache bytes or URI for image".to_string());
@@ -956,7 +950,7 @@ impl CachedPreviewContent {
                 let dynamic_image =
                     image::load_from_memory(&meta.cache_bytes).map_err(|e| e.to_string())?;
                 let (source, _texture_handle) =
-                    load_into_texture(ctx, dynamic_image, Uuid::new_v4().to_string());
+                    load_into_texture(ctx, dynamic_image, format!("cached_video_{cache_key}"));
                 let thumbnail_image = egui::Image::new(source);
                 let video_meta = VideoMeta {
                     title: meta.title,
@@ -989,7 +983,7 @@ impl CachedPreviewContent {
                 let dynamic_image =
                     image::load_from_memory(&meta.cache_bytes).map_err(|e| e.to_string())?;
                 let (source, texture_handle) =
-                    load_into_texture(ctx, dynamic_image, Uuid::new_v4().to_string());
+                    load_into_texture(ctx, dynamic_image, format!("cached_ebook_{cache_key}"));
                 let ebook_meta = EbookMeta {
                     title: meta.title,
                     metadata: meta.metadata,
@@ -1032,6 +1026,8 @@ mod tests {
             title: "test.png".to_string(),
             metadata: meta,
             exif_data: None,
+            width: cached_w,
+            height: cached_h,
             cache_bytes: Some(png_bytes),
             uri: None,
         }

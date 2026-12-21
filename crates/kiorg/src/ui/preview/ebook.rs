@@ -42,19 +42,12 @@ pub fn render(
         .striped(true)
         .show(ui, |ui| {
             // Add page count first
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::LEFT), |ui| {
-                ui.set_min_width(super::METADATA_TBL_KEY_COL_W);
-                ui.set_max_width(super::METADATA_TBL_KEY_COL_W);
-                ui.add(
-                    egui::Label::new(RichText::new(metadata::PDF_PAGE_COUNT).color(colors.fg))
-                        .wrap(),
-                );
-            });
-            ui.add(
-                egui::Label::new(RichText::new(ebook_meta.page_count.to_string()).color(colors.fg))
-                    .wrap(),
+            super::render_metadata_row(
+                ui,
+                metadata::PDF_PAGE_COUNT,
+                &ebook_meta.page_count.to_string(),
+                colors,
             );
-            ui.end_row();
 
             // Sort keys for consistent display
             let mut sorted_keys: Vec<&String> = ebook_meta.metadata.keys().collect();
@@ -63,52 +56,11 @@ pub fn render(
             // Display each metadata field in a table row
             for key in sorted_keys {
                 if let Some(value) = ebook_meta.metadata.get(key) {
-                    // Format the key with proper capitalization for display
-                    let display_key = format_metadata_key(key);
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::LEFT), |ui| {
-                        ui.set_min_width(super::METADATA_TBL_KEY_COL_W);
-                        ui.set_max_width(super::METADATA_TBL_KEY_COL_W);
-                        ui.add(
-                            egui::Label::new(RichText::new(display_key).color(colors.fg)).wrap(),
-                        );
-                    });
-                    ui.add(egui::Label::new(RichText::new(value).color(colors.fg)).wrap());
-                    ui.end_row();
+                    let display_key = super::format_metadata_key(key);
+                    super::render_metadata_row(ui, &display_key, value, colors);
                 }
             }
         });
-}
-
-/// Format metadata key for display by capitalizing words and removing prefixes
-fn format_metadata_key(key: &str) -> String {
-    // Handle common prefixes like "dc:"
-    let clean_key = if key.contains(':') {
-        key.split(':').next_back().unwrap_or(key)
-    } else {
-        key
-    };
-
-    // Split by underscores, hyphens, or spaces
-    let words: Vec<&str> = clean_key.split(['_', '-', ' ']).collect();
-
-    // Capitalize each word
-    let capitalized: Vec<String> = words
-        .iter()
-        .map(|word| {
-            if word.is_empty() {
-                String::new()
-            } else {
-                let mut chars = word.chars();
-                match chars.next() {
-                    None => String::new(),
-                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                }
-            }
-        })
-        .collect();
-
-    // Join with spaces
-    capitalized.join(" ")
 }
 
 /// Extract metadata and cover image from an ebook file and return as `PreviewContent`
