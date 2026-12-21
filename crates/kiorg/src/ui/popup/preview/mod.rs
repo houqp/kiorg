@@ -135,12 +135,14 @@ pub fn handle_show_file_popup(app: &mut Kiorg, ctx: &egui::Context) {
             let path_buf = path.to_path_buf();
             let ctx_clone = ctx.clone();
             let available_width = available_screen_width(ctx);
+            let file_size = (!entry.is_symlink).then_some(entry.size);
             let (rx, cancel_sender) =
                 create_load_popup_meta_task(entry.meta.clone(), move |entry| {
                     crate::ui::preview::image::read_image_with_metadata(
                         entry,
                         &ctx_clone,
                         Some(available_width),
+                        file_size,
                     )
                 });
             app.show_popup = Some(PopupType::Image(Box::new(PopupApp::loading(
