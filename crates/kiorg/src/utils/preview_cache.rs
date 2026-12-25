@@ -182,7 +182,6 @@ pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     {
         let mut file = fs::File::create(&temp_path)?;
         std::io::Write::write_all(&mut file, bytes)?;
-        file.sync_all()?;
     }
 
     fs::rename(temp_path, path)?;
