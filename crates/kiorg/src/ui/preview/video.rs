@@ -2,6 +2,7 @@
 
 use egui::RichText;
 use ffmpeg_sidecar::event::{FfmpegEvent, OutputVideoFrame, StreamTypeSpecificData};
+#[cfg(test)]
 use image::EncodableLayout;
 use rayon::prelude::*;
 
@@ -24,20 +25,28 @@ mod ffmpeg {
     use std::time::Instant;
     use tracing::debug;
 
-    pub(super) fn get_metadata_probe_iter(
+    pub(super) fn get_probe_and_first_frame_iter(
         path_str: &str,
+        available_width: Option<f32>,
     ) -> Result<impl Iterator<Item = FfmpegEvent>, String> {
         let start = Instant::now();
-        let mut cmd = FfmpegCommand::new()
-            .input(path_str)
-            .args(["-f", "null", "-vframes", "0", "-"]) // Fast metadata probe
+        let mut cmd = FfmpegCommand::new();
+        cmd.args(["-ss", "0"]);
+        cmd.input(path_str);
+        if let Some(w) = available_width {
+            cmd.args(["-vf", &format!("scale={}:-1:flags=fast_bilinear", w as u32)]);
+        }
+        let mut cmd = cmd
+            .args([
+                "-an", "-sn", "-dn", "-vframes", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+            ])
             .spawn()
-            .map_err(|e| format!("Failed to spawn ffmpeg probe: {e}"))?;
+            .map_err(|e| format!("Failed to spawn ffmpeg probe+frame: {e}"))?;
 
-        debug!("ffmpeg probe spawn took {:?}", start.elapsed());
+        debug!("ffmpeg probe+frame spawn took {:?}", start.elapsed());
 
         cmd.iter()
-            .map_err(|e| format!("Failed to extract video metadata: {e}"))
+            .map_err(|e| format!("Failed to extract video metadata and frame: {e}"))
     }
 
     pub(super) fn get_frame_extraction_iter(
@@ -109,9 +118,19 @@ mod ffmpeg {
         AudioStream, FfmpegEvent, Stream, StreamTypeSpecificData, VideoStream,
     };
 
-    pub(super) fn get_metadata_probe_iter(
+    pub(super) fn get_probe_and_first_frame_iter(
         _path_str: &str,
+        _available_width: Option<f32>,
     ) -> Result<impl Iterator<Item = FfmpegEvent>, String> {
+        let width = 100;
+        let height = 100;
+        let mut data = Vec::with_capacity((width * height * 3) as usize);
+        for i in 0..(width * height) {
+            let ft = i as f64 / (width * height) as f64;
+            data.push((ft * 255.0) as u8);
+            data.push(((1.0 - ft) * 255.0) as u8);
+            data.push(128);
+        }
         let events = vec![
             FfmpegEvent::ParsedInputStream(Stream {
                 stream_index: 0,
@@ -136,6 +155,15 @@ mod ffmpeg {
                     sample_rate: 44100,
                     channels: "2".to_string(),
                 }),
+            }),
+            FfmpegEvent::OutputFrame(OutputVideoFrame {
+                width,
+                height,
+                data,
+                output_index: 0,
+                pix_fmt: "rgb24".to_string(),
+                frame_num: 0,
+                timestamp: 0.0,
             }),
         ];
         Ok(events.into_iter())
@@ -348,15 +376,8 @@ fn extract_video_thumbnail(
     let start = std::time::Instant::now();
     let path_str = path.to_str().ok_or("Invalid path encoding")?;
 
-    // 1. Probe metadata and extract the first sample frame concurrently
-    // Note: we can't use disp:attached_pic here yet because we don't know if it exists until probe finishes.
-    // However, for most videos, the first frame (0.0) is what we want anyway.
-    let (probe_res, first_sample_res) = rayon::join(
-        || probe_metadata(path_str, ffmpeg_meta),
-        || extract_and_score_frame(path_str, 0.0, available_width, None),
-    );
-
-    probe_res.map_err(|e| format!("Failed to probe metadata: {e}"))?;
+    // 1. Probe metadata and extract the first sample frame (t=0) in a single ffmpeg process
+    let first_frame = probe_metadata_and_first_frame(path_str, available_width, ffmpeg_meta)?;
 
     let has_attached_pic = ffmpeg_meta
         .inputs
@@ -366,13 +387,13 @@ fn extract_video_thumbnail(
     // Collect all samples
     let mut samples = Vec::new();
     let mut skip_remaining = false;
-    if let Some(first_res) = first_sample_res {
-        let first = first_res?;
+    if let Some(frame) = first_frame {
+        let score = score_rgb_frame(&frame, available_width)?;
         // Optimization: if the first frame has a good enough score, skip the remaining position frame sampling to save time
-        if first.0 > MIN_SUFFICIENT_QUALITY_SCORE {
+        if score > MIN_SUFFICIENT_QUALITY_SCORE {
             skip_remaining = true;
         }
-        samples.push(first);
+        samples.push((score, frame));
     }
 
     // Use provided cover if already exists
@@ -471,9 +492,19 @@ fn extract_video_thumbnail(
     Ok(texture)
 }
 
-fn probe_metadata(path_str: &str, meta: &mut FfmpegMeta) -> Result<(), String> {
-    for event in ffmpeg::get_metadata_probe_iter(path_str)? {
+fn probe_metadata_and_first_frame(
+    path_str: &str,
+    available_width: Option<f32>,
+    meta: &mut FfmpegMeta,
+) -> Result<Option<OutputVideoFrame>, String> {
+    let mut first_frame = None;
+    for event in ffmpeg::get_probe_and_first_frame_iter(path_str, available_width)? {
         match event {
+            FfmpegEvent::OutputFrame(frame) => {
+                if first_frame.is_none() {
+                    first_frame = Some(frame);
+                }
+            }
             FfmpegEvent::Log(_level, msg) => {
                 // Parse generic metadata lines
                 // Example: "[info]     major_brand     : mp42"
@@ -528,7 +559,39 @@ fn probe_metadata(path_str: &str, meta: &mut FfmpegMeta) -> Result<(), String> {
             _ => {}
         }
     }
-    Ok(())
+    Ok(first_frame)
+}
+
+fn score_rgb_frame(frame: &OutputVideoFrame, available_width: Option<f32>) -> Result<f64, String> {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let expected = w.saturating_mul(h).saturating_mul(3);
+    if w == 0 || h == 0 || frame.data.len() < expected {
+        return Err("Invalid raw RGB24 frame dimensions".to_string());
+    }
+
+    const CLIP_WIDTH: usize = 320;
+    let clip_width = available_width
+        .map(|aw| (aw as usize).clamp(1, CLIP_WIDTH))
+        .unwrap_or(CLIP_WIDTH);
+    let step = (w / clip_width).max(1);
+    let sw = w.div_ceil(step);
+    let sh = h.div_ceil(step);
+    let mut luma = Vec::with_capacity(sw * sh);
+
+    // Strided BT.601 luma extraction directly from &frame.data (no full-frame clone or resize)
+    for y in (0..h).step_by(step) {
+        let row_start = y * w * 3;
+        for x in (0..w).step_by(step) {
+            let idx = row_start + x * 3;
+            let r = u32::from(frame.data[idx]);
+            let g = u32::from(frame.data[idx + 1]);
+            let b = u32::from(frame.data[idx + 2]);
+            luma.push(((77 * r + 150 * g + 29 * b) >> 8) as u8);
+        }
+    }
+
+    Ok(calculate_frame_quality_luma(&luma, sw, sh))
 }
 
 fn extract_and_score_frame(
@@ -540,51 +603,25 @@ fn extract_and_score_frame(
     let mut iter =
         ffmpeg::get_frame_extraction_iter(path_str, seek_time, available_width, mapping)?;
     let frame = iter.next()?;
-
-    let score = {
-        let rgb_img = match image::RgbImage::from_raw(frame.width, frame.height, frame.data.clone())
-        {
-            Some(img) => img,
-            None => {
-                return Some(Err(format!(
-                    "Failed to create image buffer from raw data for frame at {}",
-                    seek_time
-                )));
-            }
-        };
-        // Use grayscale version for faster scoring
-        const CLIP_WIDTH: u32 = 320;
-        let clip_width = available_width
-            .map(|w| (w as u32).min(CLIP_WIDTH))
-            .unwrap_or(CLIP_WIDTH);
-        let gray = if frame.width > clip_width {
-            let n_width = clip_width;
-            let n_height = (frame.height as f64 * (n_width as f64 / frame.width as f64)) as u32;
-            let resized = image::imageops::resize(
-                &rgb_img,
-                n_width,
-                n_height,
-                image::imageops::FilterType::Triangle,
-            );
-            image::DynamicImage::ImageRgb8(resized)
-        } else {
-            image::DynamicImage::ImageRgb8(rgb_img)
-        }
-        .grayscale();
-        calculate_frame_quality(&gray)
+    let score = match score_rgb_frame(&frame, available_width) {
+        Ok(s) => s,
+        Err(e) => return Some(Err(e)),
     };
-
     Some(Ok((score, frame)))
 }
 
+#[cfg(test)]
 fn calculate_frame_quality(dynamic_img: &image::DynamicImage) -> f64 {
     let img = dynamic_img.to_luma8();
     let (width, height) = img.dimensions();
-    let total_pixels = (width * height) as f64;
+    calculate_frame_quality_luma(img.as_bytes(), width as usize, height as usize)
+}
+
+fn calculate_frame_quality_luma(pixels: &[u8], w: usize, h: usize) -> f64 {
+    let total_pixels = (w * h) as f64;
     if total_pixels == 0.0 {
         return 0.0;
     }
-    let pixels = img.as_bytes();
 
     // Pass 1: Calculate the mean brightness
     let sum: u64 = pixels.iter().map(|p| *p as u64).sum();
@@ -616,8 +653,6 @@ fn calculate_frame_quality(dynamic_img: &image::DynamicImage) -> f64 {
 
     // Sharpness (Laplacian variance)
     let mut lap_sum = 0.0;
-    let w = width as usize;
-    let h = height as usize;
 
     if h > 2 && w > 2 {
         for y in 1..h - 1 {
@@ -639,7 +674,7 @@ fn calculate_frame_quality(dynamic_img: &image::DynamicImage) -> f64 {
         }
     }
 
-    let lap_count = (w - 2) * (h - 2);
+    let lap_count = w.saturating_sub(2) * h.saturating_sub(2);
     let lap_variance = if lap_count > 0 {
         lap_sum / lap_count as f64
     } else {
@@ -760,5 +795,22 @@ mod tests {
             "Gradient image should have a higher score than black image, got {}",
             score
         );
+    }
+
+    #[test]
+    fn test_score_rgb_frame_thin_single_row_sample_does_not_underflow() {
+        let width = 1920u32;
+        let height = 4u32;
+        let frame = OutputVideoFrame {
+            width,
+            height,
+            data: vec![128u8; (width * height * 3) as usize],
+            output_index: 0,
+            pix_fmt: "rgb24".to_string(),
+            frame_num: 0,
+            timestamp: 0.0,
+        };
+        let score = score_rgb_frame(&frame, Some(1920.0)).expect("thin frame should score cleanly");
+        assert!(score.is_finite() && (0.0..=1.0).contains(&score));
     }
 }
