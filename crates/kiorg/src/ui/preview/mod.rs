@@ -160,6 +160,38 @@ pub fn prefix_dir_name(name: &str) -> String {
     format!("📁 {name}")
 }
 
+/// Format a metadata key for display by stripping prefixes like `"dc:"` and capitalizing words.
+pub(crate) fn format_metadata_key(key: &str) -> String {
+    let clean_key = key.rsplit(':').next().unwrap_or(key);
+    clean_key
+        .split(['_', '-', ' '])
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                None => String::new(),
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Render a standard two-column metadata grid row.
+pub(crate) fn render_metadata_row(
+    ui: &mut egui::Ui,
+    key: &str,
+    value: &str,
+    colors: &crate::config::colors::AppColors,
+) {
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::LEFT), |ui| {
+        ui.set_min_width(METADATA_TBL_KEY_COL_W);
+        ui.set_max_width(METADATA_TBL_KEY_COL_W);
+        ui.add(egui::Label::new(egui::RichText::new(key).color(colors.fg)).wrap());
+    });
+    ui.add(egui::Label::new(egui::RichText::new(value).color(colors.fg)).wrap());
+    ui.end_row();
+}
+
 /// Update the preview cache based on the selected file
 pub fn update_selected_cache(app: &mut Kiorg, ctx: &egui::Context) {
     let tab = app.tab_manager.current_tab_ref();
@@ -191,7 +223,7 @@ pub fn update_selected_cache(app: &mut Kiorg, ctx: &egui::Context) {
         if is_undersized_image {
             preview_cache::delete_preview(&cache_key);
         } else {
-            match cached.try_into_preview_content(ctx) {
+            match cached.try_into_preview_content(ctx, &cache_key) {
                 Ok(content) => {
                     app.preview_content = Some(content);
                     return;

@@ -1,51 +1,11 @@
 //! Loading state module for preview content
 use crate::app::Kiorg;
-use crate::config::colors::AppColors;
 use crate::models::dir_entry::DirEntryMeta;
 use crate::models::preview_content::{PreviewContent, PreviewReceiver};
-use egui::RichText;
 use std::cell::Cell;
 use std::io::Read;
-use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
-
-/// Render loading state
-pub fn render(
-    app: &mut Kiorg,
-    ctx: &egui::Context,
-    ui: &mut egui::Ui,
-    path: &Path,
-    receiver: PreviewReceiver,
-    colors: &AppColors,
-) {
-    // Display loading indicator
-    ui.vertical_centered(|ui| {
-        ui.add_space(20.0);
-        ui.spinner();
-        ui.add_space(10.0);
-        ui.label(
-            RichText::new(format!(
-                "Loading preview contents for {}",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            ))
-            .color(colors.fg),
-        );
-    });
-
-    // Try to get a lock on the receiver
-    let receiver = receiver.lock().expect("failed to obtain lock");
-    // Try to receive the result without blocking
-    if let Ok(result) = receiver.try_recv() {
-        // Request a repaint to update the UI with the result
-        ctx.request_repaint();
-        // Update the preview content with the result
-        app.preview_content = Some(match result {
-            Ok(content) => content,
-            Err(e) => PreviewContent::text(format!("Error loading file: {e}")),
-        });
-    }
-}
 
 fn set_loading(
     app: &mut Kiorg,
