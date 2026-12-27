@@ -391,15 +391,42 @@ fn emit_mesh(
         return Ok(());
     }
     acc.reserve_triangles(mesh.triangles.len());
+    // Pre-transform vertices once for dense meshes where vertices are shared across
+    // triangles; for sparse or cap-bounded meshes, transform referenced corners on demand.
+    let max_emitted = mesh.triangles.len().min(acc.remaining_triangles());
+    if mesh.vertices.len() <= max_emitted.saturating_mul(3) {
+        let mut buf = Vec::with_capacity(mesh.vertices.len());
+        for (index, p) in mesh.vertices.iter().enumerate() {
+            if index.is_multiple_of(4096) {
+                cancel.check()?;
+            }
+            buf.push(transform.transform_point3(DVec3::new(p.x.into(), p.y.into(), p.z.into())));
+        }
+        emit_triangles(model, object, mesh, acc, origin, cancel, |index| {
+            buf.get(index as usize).copied()
+        })
+    } else {
+        emit_triangles(model, object, mesh, acc, origin, cancel, |index| {
+            mesh.vertices
+                .get(index as usize)
+                .map(|p| transform.transform_point3(DVec3::new(p.x.into(), p.y.into(), p.z.into())))
+        })
+    }
+}
+
+fn emit_triangles(
+    model: &Model,
+    object: &Object,
+    mesh: &Mesh,
+    acc: &mut MeshAccumulator,
+    origin: &mut Option<DVec3>,
+    cancel: &MeshCancellation,
+    corner: impl Fn(u32) -> Option<DVec3>,
+) -> Result<(), String> {
     let default_color = object
         .pid
         .map(|pid| lookup_color(model, pid, object.pindex.unwrap_or(0)))
         .unwrap_or(mesh::DEFAULT_MESH_COLOR);
-    let corner = |index: u32| {
-        mesh.vertices
-            .get(index as usize)
-            .map(|p| transform.transform_point3(DVec3::new(p.x.into(), p.y.into(), p.z.into())))
-    };
     for (index, tri) in mesh.triangles.iter().enumerate() {
         if index.is_multiple_of(1024) {
             cancel.check()?;

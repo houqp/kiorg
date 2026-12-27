@@ -230,10 +230,16 @@ impl MeshAccumulator {
         acc
     }
 
+    /// Number of additional triangles accepted before hitting the preview cap.
+    #[must_use]
+    pub fn remaining_triangles(&self) -> usize {
+        self.cap.saturating_sub(self.pushed)
+    }
+
     /// Grow the vertex buffer once for an upcoming mesh. Further pushes up to
     /// this many triangles do not reallocate.
     pub fn reserve_triangles(&mut self, triangles: usize) {
-        let room = self.cap.saturating_sub(self.pushed);
+        let room = self.remaining_triangles();
         self.vertices.reserve(triangles.min(room) * 3);
     }
 
