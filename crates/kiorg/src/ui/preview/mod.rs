@@ -196,6 +196,7 @@ pub(crate) fn render_metadata_row(
 pub fn update_selected_cache(app: &mut Kiorg, ctx: &egui::Context) {
     let tab = app.tab_manager.current_tab_ref();
     let Some(entry) = tab.selected_entry() else {
+        app.pending_preview = None;
         app.preview_content = None;
         app.cached_preview_path = None;
         return;
@@ -203,7 +204,12 @@ pub fn update_selected_cache(app: &mut Kiorg, ctx: &egui::Context) {
     if app.cached_preview_path.as_ref() == Some(&entry.meta.path) {
         return;
     }
+    app.pending_preview = None;
     app.cached_preview_path = Some(entry.meta.path.clone());
+    loading::record_selection(
+        &mut app.last_preview_dispatch,
+        &mut app.next_preview_run_after,
+    );
 
     // do not cache directory list preview
     if entry.is_dir {

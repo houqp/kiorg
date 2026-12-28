@@ -5,7 +5,33 @@ use crate::models::preview_content::{PreviewContent, PreviewReceiver};
 use std::cell::Cell;
 use std::io::Read;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const IDLE_DEBOUNCE_THRESHOLD: Duration = Duration::from_millis(150);
+const RAPID_DEBOUNCE: Duration = Duration::from_millis(70);
+
+/// A preview load deferred on the UI thread until its adaptive debounce deadline elapses.
+/// Storing this on `Kiorg` avoids spawning OS threads or queueing mesh jobs during rapid scrolling.
+pub struct PendingPreview {
+    run_after: Instant,
+    start: Box<dyn FnOnce(&mut Kiorg)>,
+}
+
+/// Records a selection change so adaptive debouncing observes all navigation activity
+/// (including cache hits and empty files), setting `next_run_after` for any async load.
+pub(crate) fn record_selection(
+    last_dispatch: &mut Option<Instant>,
+    next_run_after: &mut Option<Instant>,
+) {
+    let now = Instant::now();
+    *next_run_after = match *last_dispatch {
+        Some(prev) if now.duration_since(prev) < IDLE_DEBOUNCE_THRESHOLD => {
+            Some(now + RAPID_DEBOUNCE)
+        }
+        _ => None,
+    };
+    *last_dispatch = Some(now);
+}
 
 fn set_loading(
     app: &mut Kiorg,
@@ -13,6 +39,7 @@ fn set_loading(
     receiver: PreviewReceiver,
     cancel: mpsc::Sender<()>,
 ) {
+    app.pending_preview = None;
     if let Some(PreviewContent::Loading { cancel: prev, .. }) = &app.preview_content {
         let _ = prev.send(());
     }
@@ -23,14 +50,69 @@ fn set_loading(
     });
 }
 
-/// Helper function to load preview content asynchronously
+/// Fire a pending debounced preview once its deadline elapses, or schedule a repaint for it.
+pub fn poll_pending_preview(app: &mut Kiorg, ctx: &egui::Context) {
+    let Some(remaining) = app
+        .pending_preview
+        .as_ref()
+        .map(|p| p.run_after.saturating_duration_since(Instant::now()))
+    else {
+        return;
+    };
+    if remaining.is_zero() {
+        if let Some(pending) = app.pending_preview.take() {
+            (pending.start)(app);
+        }
+    } else {
+        ctx.request_repaint_after(remaining);
+    }
+}
+
+fn schedule_preview(
+    app: &mut Kiorg,
+    path: std::path::PathBuf,
+    start: impl FnOnce(&mut Kiorg) + 'static,
+) {
+    if let Some(deadline) = app.next_preview_run_after.take() {
+        let (_tx, rx) = mpsc::channel();
+        let (cancel, _cancel_rx) = mpsc::channel();
+        set_loading(app, path, Arc::new(Mutex::new(rx)), cancel);
+        app.pending_preview = Some(PendingPreview {
+            run_after: deadline,
+            start: Box::new(start),
+        });
+    } else {
+        start(app);
+    }
+}
+
+fn spawn_preview_task<F>(app: &mut Kiorg, entry: DirEntryMeta, processor: F)
+where
+    F: FnOnce(DirEntryMeta) -> Result<PreviewContent, String> + Send + 'static,
+{
+    let path = entry.path.clone();
+    let (sender, receiver) = mpsc::channel();
+    let (cancel, cancel_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        if !matches!(cancel_receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            return;
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| processor(entry)))
+            .unwrap_or_else(|_| Err("preview worker panicked".into()));
+        let _ = sender.send(result);
+    });
+    set_loading(app, path, Arc::new(Mutex::new(receiver)), cancel);
+}
+
+/// Helper function to load preview content asynchronously with UI-side adaptive debouncing.
 pub fn load_preview_async<F>(app: &mut Kiorg, entry: DirEntryMeta, processor: F)
 where
     F: FnOnce(DirEntryMeta) -> Result<PreviewContent, String> + Send + 'static,
 {
     let path = entry.path.clone();
-    let (receiver, cancel) = create_preview_task(entry, processor);
-    set_loading(app, path, receiver, cancel);
+    schedule_preview(app, path, move |app| {
+        spawn_preview_task(app, entry, processor);
+    });
 }
 
 #[derive(Default)]
@@ -100,12 +182,7 @@ fn mesh_sender() -> &'static Mutex<mpsc::SyncSender<MeshJob>> {
         let (tx, rx) = mpsc::sync_channel::<MeshJob>(64);
         std::thread::spawn(move || {
             for job in rx {
-                if let Some(receiver) = &job.cancellation.receiver
-                    && !matches!(
-                        receiver.recv_timeout(Duration::from_millis(100)),
-                        Err(mpsc::RecvTimeoutError::Timeout)
-                    )
-                {
+                if job.cancellation.check().is_err() {
                     let _ = job.sender.send(Err("mesh preview cancelled".into()));
                     continue;
                 }
@@ -120,7 +197,7 @@ fn mesh_sender() -> &'static Mutex<mpsc::SyncSender<MeshJob>> {
     })
 }
 
-pub fn load_mesh_preview_async<F>(app: &mut Kiorg, entry: DirEntryMeta, processor: F)
+fn enqueue_mesh_preview<F>(app: &mut Kiorg, entry: DirEntryMeta, processor: F)
 where
     F: FnOnce(DirEntryMeta, &MeshCancellation) -> Result<PreviewContent, String> + Send + 'static,
 {
@@ -147,36 +224,14 @@ where
     set_loading(app, path, Arc::new(Mutex::new(receiver)), cancel);
 }
 
-/// Create an async preview content loading task
-pub fn create_preview_task<F>(
-    entry: DirEntryMeta,
-    processor: F,
-) -> (PreviewReceiver, mpsc::Sender<()>)
+pub fn load_mesh_preview_async<F>(app: &mut Kiorg, entry: DirEntryMeta, processor: F)
 where
-    F: FnOnce(DirEntryMeta) -> Result<PreviewContent, String> + Send + 'static,
+    F: FnOnce(DirEntryMeta, &MeshCancellation) -> Result<PreviewContent, String> + Send + 'static,
 {
-    // Create a channel for process result communication
-    let (sender, receiver) = std::sync::mpsc::channel();
-    // Create a channel for cancel signaling
-    let (cancel_sender, cancel_receiver) = mpsc::channel();
-
-    // Spawn a thread to process the file
-    std::thread::spawn(move || {
-        // Wait for debounce treshold
-        match cancel_receiver.recv_timeout(Duration::from_millis(100)) {
-            Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                // Cancel signal received or dropped, terminate early
-                return;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Timeout reached, proceed with processing
-            }
-        }
-        let preview_result = processor(entry);
-        let _ = sender.send(preview_result);
+    let path = entry.path.clone();
+    schedule_preview(app, path, move |app| {
+        enqueue_mesh_preview(app, entry, processor);
     });
-
-    (Arc::new(Mutex::new(receiver)), cancel_sender)
 }
 
 /// Type alias for the return type of popup loading tasks
