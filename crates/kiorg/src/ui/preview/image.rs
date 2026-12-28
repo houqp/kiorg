@@ -114,6 +114,42 @@ fn decode_heif(path: &Path) -> Result<image::DynamicImage, String> {
     .ok_or_else(|| "Failed to decode image: unexpected size".to_string())
 }
 
+fn parse_exif_map(
+    raw: &[u8],
+) -> (
+    Option<HashMap<String, String>>,
+    Option<image::metadata::Orientation>,
+) {
+    // WebP and some container EXIF chunks include a 6-byte `Exif\0\0` header
+    // before the TIFF header that `kamadak-exif` expects at byte 0.
+    let tiff = raw.strip_prefix(b"Exif\0\0").unwrap_or(raw);
+    let (fields, _) = match exif::parse_exif(tiff) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            tracing::warn!("Failed to parse EXIF data: {e}");
+            return (None, None);
+        }
+    };
+    if fields.is_empty() {
+        return (None, None);
+    }
+    let mut exif_map = HashMap::with_capacity(fields.len());
+    let mut orientation = None;
+    for field in fields {
+        if field.ifd_num == exif::In::PRIMARY
+            && field.tag == exif::Tag::Orientation
+            && let Some(val) = field.value.get_uint(0).and_then(|v| u8::try_from(v).ok())
+        {
+            orientation = image::metadata::Orientation::from_exif(val);
+        }
+        exif_map.insert(
+            format!("{}", field.tag),
+            format!("{}", field.display_value()),
+        );
+    }
+    (Some(exif_map), orientation)
+}
+
 /// Read image file, extract metadata, and create `PreviewContent`
 pub fn read_image_with_metadata(
     entry: DirEntryMeta,
@@ -138,32 +174,35 @@ pub fn read_image_with_metadata(
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| format!("failed to create decoder for image: {e}"))?;
-    let exif_bytes = decoder
-        .exif_metadata()
-        .map_err(|e| format!("failed to extract exif metadata: {e}"))?;
-    let orientation = decoder
-        .orientation()
-        .map_err(|e| format!("failed to get image orientation: {e}"))?;
-
-    // Create a separate HashMap for EXIF data
-    let mut exif_data = None;
-
-    if let Some(v) = exif_bytes {
-        let (fields, _) =
-            exif::parse_exif(v.as_ref()).map_err(|e| format!("failed to parse EXIF data: {e}"))?;
-
-        // Only create the HashMap if we have EXIF data
-        if !fields.is_empty() {
-            let mut exif_map = HashMap::new();
-            for field in fields {
-                exif_map.insert(
-                    format!("{}", field.tag),
-                    format!("{}", field.display_value()),
-                );
-            }
-            exif_data = Some(exif_map);
+    let exif_bytes = match decoder.exif_metadata() {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!("Failed to extract EXIF metadata: {e}");
+            None
         }
-    }
+    };
+    let (exif_data, exif_orientation) = exif_bytes
+        .as_deref()
+        .map(parse_exif_map)
+        .unwrap_or((None, None));
+    let decoder_orientation = match decoder.orientation() {
+        Ok(orientation) => orientation,
+        Err(e) => {
+            tracing::warn!("Failed to get image orientation: {e}");
+            image::metadata::Orientation::NoTransforms
+        }
+    };
+    let ext = super::path_to_ext_info(&entry.path);
+    // HEIF transforms (`irot`/`imir`) are already applied by `heifer`; only fall back to
+    // EXIF orientation on other formats (e.g., WebP with `Exif\0\0` prefix) where the
+    // decoder returned `NoTransforms`.
+    let orientation = if decoder_orientation == image::metadata::Orientation::NoTransforms
+        && !matches!(ext.as_str(), "heic" | "heif")
+    {
+        exif_orientation.unwrap_or(image::metadata::Orientation::NoTransforms)
+    } else {
+        decoder_orientation
+    };
 
     if let Ok(metadata_os) = std::fs::metadata(&entry.path) {
         let size = metadata_os.len();
@@ -488,5 +527,32 @@ mod tests {
         // The same colour needs more red and less green in the smaller sRGB gamut
         let [r, g, _] = decode_heif(&path).unwrap().to_rgb8()[(32, 32)].0;
         assert!(r > 205 && g < 97, "not converted: r={r} g={g}");
+    }
+
+    #[test]
+    fn test_parse_exif_map_strips_prefix_and_ignores_invalid() {
+        // Minimal little-endian TIFF with 1 IFD0 entry: Orientation (0x0112) = 6 (Rotate90)
+        let tiff: &[u8] = &[
+            b'I', b'I', 0x2A, 0x00, // little-endian TIFF magic
+            0x08, 0x00, 0x00, 0x00, // offset to IFD0 = 8
+            0x01, 0x00, // 1 entry
+            0x12, 0x01, // tag Orientation (0x0112)
+            0x03, 0x00, // type SHORT
+            0x01, 0x00, 0x00, 0x00, // count 1
+            0x06, 0x00, 0x00, 0x00, // value 6 (Rotate90)
+            0x00, 0x00, 0x00, 0x00, // next IFD offset = 0
+        ];
+        let mut with_prefix = b"Exif\0\0".to_vec();
+        with_prefix.extend_from_slice(tiff);
+
+        let (parsed, orientation) = parse_exif_map(&with_prefix);
+        assert!(
+            parsed
+                .expect("Exif\\0\\0 prefix should be stripped")
+                .contains_key("Orientation")
+        );
+        assert_eq!(orientation, Some(image::metadata::Orientation::Rotate90));
+
+        assert_eq!(parse_exif_map(b"not valid exif bytes"), (None, None));
     }
 }
