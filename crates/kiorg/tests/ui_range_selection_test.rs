@@ -2,6 +2,7 @@
 mod ui_test_helpers;
 
 use egui::Key;
+use egui_kittest::kittest::Queryable;
 use tempfile::tempdir;
 use ui_test_helpers::{cmd_modifiers, create_harness, create_test_files};
 
@@ -33,6 +34,7 @@ fn test_range_selection_toggle() {
     harness.step();
 
     // Range selection should now be active
+    assert!(harness.query_by_label("1 selected").is_some());
     {
         let tab = harness.state().tab_manager.current_tab_ref();
         assert!(
@@ -62,6 +64,7 @@ fn test_range_selection_toggle() {
     harness.step();
 
     // Check the range selection range
+    assert!(harness.query_by_label("3 selected").is_some());
     {
         let tab = harness.state().tab_manager.current_tab_ref();
         assert!(
@@ -104,6 +107,7 @@ fn test_range_selection_toggle() {
     harness.step();
 
     // Range selection should now be inactive
+    assert!(harness.query_by_label_contains(" selected").is_none());
     {
         let tab = harness.state().tab_manager.current_tab_ref();
         assert!(
@@ -831,6 +835,7 @@ fn test_range_selection_with_search_filter() {
     harness.step();
 
     // Verify get_range_selected_entries only returns visible filtered entries
+    assert!(harness.query_by_label("3 selected").is_some());
     {
         let tab = harness.state().tab_manager.current_tab_ref();
         let selected_entries = tab
@@ -987,6 +992,7 @@ fn test_range_selection_delete_empty_filtered_range_does_not_fallback_to_hidden_
     harness.step();
 
     // Confirm we are back on tab 1 with an active range whose filtered entries are empty
+    assert!(harness.query_by_label("0 selected").is_some());
     {
         let tab = harness.state().tab_manager.current_tab_ref();
         assert!(tab.is_range_selection_active());

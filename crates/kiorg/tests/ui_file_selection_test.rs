@@ -2,6 +2,7 @@
 mod ui_test_helpers;
 
 use egui::Key;
+use egui_kittest::kittest::Queryable;
 use kiorg::ui::popup::PopupType;
 use tempfile::tempdir;
 use ui_test_helpers::{create_harness, create_test_files, ctrl_modifiers, wait_for_condition};
@@ -33,6 +34,7 @@ fn test_ctrl_a_select_all_and_delete() {
     // Press Ctrl+A to select all entries
     harness.key_press_modifiers(ctrl_modifiers(), Key::A);
     harness.step();
+    assert!(harness.query_by_label("5 selected").is_some());
 
     // Verify all entries are now selected
     {

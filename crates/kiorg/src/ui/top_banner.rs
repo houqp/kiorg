@@ -8,6 +8,10 @@ pub fn draw(app: &mut Kiorg, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let tab_indexes = app.tab_manager.tab_indexes();
 
+            if let Some(count) = app.tab_manager.current_tab_ref().selection_count() {
+                ui.label(RichText::new(format!("{count} selected")).color(app.colors.highlight));
+            }
+
             // Path navigation on the left
             ui.with_layout(egui::Layout::left_to_right(egui::Align::LEFT), |ui| {
                 if let Some(message) = path_nav::draw_path_navigation(
