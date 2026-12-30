@@ -406,6 +406,11 @@ pub fn render_interactive(
 
         let (raw_img_w, raw_img_h) = if let Some(size) = image.size() {
             (size[0], size[1])
+        } else if let Ok(egui::load::TexturePoll::Ready { texture }) = image.load_for_size(
+            ui.ctx(),
+            egui::vec2(default_init_width, default_init_height),
+        ) {
+            (texture.size[0], texture.size[1])
         } else {
             // early return if image hasn't been loaded
             ui.allocate_ui_with_layout(
@@ -554,5 +559,61 @@ mod tests {
         assert_eq!(orientation, Some(image::metadata::Orientation::Rotate90));
 
         assert_eq!(parse_exif_map(b"not valid exif bytes"), (None, None));
+    }
+
+    #[test]
+    fn test_render_interactive_loads_uri_gif() {
+        let dir = tempfile::tempdir().unwrap();
+        let gif_path = dir.path().join("anim.gif");
+        {
+            let file = std::fs::File::create(&gif_path).unwrap();
+            let mut encoder = image::codecs::gif::GifEncoder::new(file);
+            let frame = image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 255]));
+            encoder.encode_frame(image::Frame::new(frame)).unwrap();
+        }
+
+        let uri = image_path_to_uri(&gif_path);
+        let image = egui::Image::new(egui::widgets::ImageSource::Uri(uri.into()));
+        // egui's Image::size() unconditionally returns None for URI-backed images.
+        assert!(image.size().is_none());
+
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+
+        let mut loaded_gif_texture = false;
+        let mut painted_textured_mesh = false;
+        let source_id = egui::Id::new("test_uri_gif");
+
+        for _ in 0..50 {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                render_interactive(ui, &image, source_id, 400.0, 300.0);
+            });
+            if output
+                .textures_delta
+                .set
+                .iter()
+                .any(|(_, delta)| delta.image.size() == [16, 16])
+            {
+                loaded_gif_texture = true;
+            }
+            let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);
+            if shapes.iter().any(|cs| match &cs.primitive {
+                egui::epaint::Primitive::Mesh(mesh) => {
+                    mesh.texture_id != egui::TextureId::default()
+                }
+                egui::epaint::Primitive::Callback(_) => false,
+            }) {
+                painted_textured_mesh = true;
+            }
+            if loaded_gif_texture && painted_textured_mesh {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        assert!(
+            loaded_gif_texture && painted_textured_mesh,
+            "render_interactive should load and paint URI-backed GIF (loaded={loaded_gif_texture}, painted={painted_textured_mesh})"
+        );
     }
 }
