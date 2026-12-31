@@ -64,7 +64,11 @@ pub fn render(
 }
 
 /// Extract metadata and cover image from an ebook file and return as `PreviewContent`
-pub fn extract_ebook_metadata(entry: DirEntryMeta) -> Result<EbookMeta, String> {
+pub fn extract_ebook_metadata(
+    entry: DirEntryMeta,
+    ctx: &egui::Context,
+    available_width: Option<f32>,
+) -> Result<EbookMeta, String> {
     let path = &entry.path;
     let epub = rbook::Epub::options()
         // Skip parsing the table of contents; not required here
@@ -76,26 +80,48 @@ pub fn extract_ebook_metadata(entry: DirEntryMeta) -> Result<EbookMeta, String> 
     let metadata = create_metadata_map(&epub);
     // Get page count (count readable content items in spine)
     let page_count = epub.spine().len() as isize;
-    // Try to extract the cover image
-    let cover_data = try_extract_cover_data(&epub)
-        // Create a default "no cover" image if extraction fails
-        .unwrap_or_else(|| {
-            ImageSource::Texture(SizedTexture::new(TextureId::Managed(0), Vec2::ZERO))
-        });
 
-    let meta = EbookMeta::new(metadata.clone(), cover_data, None, page_count, path);
+    // Decode and resize the cover image once on the worker thread so the UI
+    // thread never decodes it and cached covers stay bounded to panel width.
+    let decoded_cover = try_decode_cover_image(&epub, available_width);
+    let (cover_source, texture_handle) = if let Some(ref img) = decoded_cover {
+        let rgba = img.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        let color_image =
+            egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_flat_samples().as_slice());
+        let texture = ctx.load_texture(
+            format!("epub_cover_{}", path.display()),
+            color_image,
+            egui::TextureOptions::default(),
+        );
+        let source = ImageSource::Texture(SizedTexture::from_handle(&texture));
+        (source, Some(texture))
+    } else {
+        (
+            ImageSource::Texture(SizedTexture::new(TextureId::Managed(0), Vec2::ZERO)),
+            None,
+        )
+    };
 
-    // Queue cache save on shared background worker after metadata is resolved
-    if let ImageSource::Bytes { bytes, .. } = &meta.cover {
+    let meta = EbookMeta::new(
+        metadata.clone(),
+        cover_source,
+        texture_handle,
+        page_count,
+        path,
+    );
+
+    // Queue cache save on shared background worker using the already-resized cover
+    if let Some(cover_img) = decoded_cover {
         let title_clone = meta.title.clone();
-        let raw_bytes = bytes.to_vec();
 
         preview_cache::save_preview_async(move || {
             let mut png_bytes = Vec::new();
-
-            // Convert the cover image to PNG for consistency
-            if let Err(error) = cover_image_to_png(&raw_bytes, &mut png_bytes) {
-                tracing::warn!("Failed to convert cover image to PNG for cache: {}", error);
+            if let Err(error) = cover_img.write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            ) {
+                tracing::warn!("Failed to encode cover image to PNG for cache: {}", error);
                 return;
             }
 
@@ -107,7 +133,6 @@ pub fn extract_ebook_metadata(entry: DirEntryMeta) -> Result<EbookMeta, String> 
                 cache_bytes: png_bytes,
             });
 
-            // Save to cache
             if let Err(e) = preview_cache::save_preview(&cache_key, &cached_content) {
                 tracing::warn!("Failed to save ebook preview cache: {}", e);
             }
@@ -177,30 +202,25 @@ fn create_metadata_map(epub: &rbook::Epub) -> HashMap<String, String> {
     metadata
 }
 
-/// Try to extract cover image from an ebook document using rbook
-fn try_extract_cover_data(epub: &rbook::Epub) -> Option<ImageSource<'static>> {
+/// Decode and optionally downscale the EPUB cover image to `available_width`.
+fn try_decode_cover_image(
+    epub: &rbook::Epub,
+    available_width: Option<f32>,
+) -> Option<image::DynamicImage> {
     let cover_entry = epub.manifest().cover_image()?;
     let raw_bytes = cover_entry.read_bytes().ok()?;
-
-    // Generate a unique id for the ImageSource URI
-    let cover_texture_id = epub.metadata().identifiers().next().map_or_else(
-        || {
-            let now = std::time::SystemTime::now();
-            let datetime: chrono::DateTime<chrono::Utc> = now.into();
-            datetime.format("%Y-%m-%d_%H:%M:%S").to_string()
-        },
-        |id| id.value().to_string(),
-    );
-
-    Some(ImageSource::Bytes {
-        uri: format!("bytes://epub_cover_{cover_texture_id}").into(),
-        bytes: raw_bytes.into(),
-    })
-}
-
-fn cover_image_to_png(raw_cover_image: &[u8], png_buffer: &mut Vec<u8>) -> image::ImageResult<()> {
-    let image = image::load_from_memory(raw_cover_image)?;
-    let mut cursor = std::io::Cursor::new(png_buffer);
-
-    image.write_to(&mut cursor, image::ImageFormat::Png)
+    let mut img = image::load_from_memory(&raw_bytes).ok()?;
+    if let Some(w) = available_width {
+        let w_u32 = w as u32;
+        if w_u32 > 0 && img.width() > w_u32 {
+            let new_height = ((f64::from(w_u32) * f64::from(img.height())) / f64::from(img.width()))
+                .ceil() as u32;
+            img = img.resize(
+                w_u32,
+                new_height.max(1),
+                image::imageops::FilterType::Triangle,
+            );
+        }
+    }
+    Some(img)
 }

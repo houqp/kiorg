@@ -185,6 +185,32 @@ impl PdfDocument {
         }
     }
     pub fn render_page(&self, page_number: isize, dpi: f32) -> Result<(Vec<u8>, i32, i32), String> {
+        self.render_page_with(page_number, |_| dpi)
+    }
+
+    /// Render a page targeting `target_width_px` physical pixels based on the page's
+    /// actual width in points (`1/72"`), clamping the resulting DPI to `[min_dpi, max_dpi]`.
+    pub fn render_page_for_width(
+        &self,
+        page_number: isize,
+        target_width_px: f32,
+        min_dpi: f32,
+        max_dpi: f32,
+    ) -> Result<(Vec<u8>, i32, i32), String> {
+        self.render_page_with(page_number, |page_width_pts| {
+            if page_width_pts > 0.0 && target_width_px > 0.0 {
+                (target_width_px * 72.0 / page_width_pts).clamp(min_dpi, max_dpi)
+            } else {
+                max_dpi
+            }
+        })
+    }
+
+    fn render_page_with(
+        &self,
+        page_number: isize,
+        dpi_for_width_pts: impl FnOnce(f32) -> f32,
+    ) -> Result<(Vec<u8>, i32, i32), String> {
         let _lock = pdfium_guard();
         let page = unsafe { ffi::FPDF_LoadPage(self.doc, page_number as i32) };
         if page.is_null() {
@@ -193,6 +219,7 @@ impl PdfDocument {
 
         let page_width = unsafe { ffi::FPDF_GetPageWidthF(page) };
         let page_height = unsafe { ffi::FPDF_GetPageHeightF(page) };
+        let dpi = dpi_for_width_pts(page_width);
 
         let width = (page_width * dpi / 72.0).round() as i32;
         let height = (page_height * dpi / 72.0).round() as i32;
