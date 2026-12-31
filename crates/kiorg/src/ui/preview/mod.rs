@@ -274,8 +274,9 @@ pub fn update_selected_cache(app: &mut Kiorg, ctx: &egui::Context) {
         image_extensions!() => {
             let ctx_clone = ctx.clone();
             let available_width = app.calculate_right_panel_width(ctx);
+            let file_size = (!entry.is_symlink).then_some(entry.size);
             loading::load_preview_async(app, entry.meta.clone(), move |entry| {
-                image::read_image_with_metadata(entry, &ctx_clone, Some(available_width))
+                image::read_image_with_metadata(entry, &ctx_clone, Some(available_width), file_size)
                     .map(PreviewContent::Image)
             });
         }

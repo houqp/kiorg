@@ -99,10 +99,9 @@ fn image_path_to_uri(path: &Path) -> String {
 }
 
 /// Decode to sRGB: most HEIC photos are Display P3, which the `image` decoder leaves unconverted
-fn decode_heif(path: &Path) -> Result<image::DynamicImage, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("failed to open image: {e}"))?;
+fn decode_heif_bytes(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     let options = heifer::Options::new().with_fallback_to_coded_color(true);
-    let decoded = heifer::decode_reader_srgb_rgba8(std::io::BufReader::new(file), &options)
+    let decoded = heifer::decode_srgb_rgba8(bytes, &options)
         .map_err(|e| format!("Failed to decode image: {e}"))?;
 
     let (width, height) = (decoded.width, decoded.height);
@@ -112,6 +111,12 @@ fn decode_heif(path: &Path) -> Result<image::DynamicImage, String> {
         image::RgbImage::from_raw(width, height, decoded.into_rgb8()).map(Into::into)
     }
     .ok_or_else(|| "Failed to decode image: unexpected size".to_string())
+}
+
+#[cfg(test)]
+fn decode_heif(path: &std::path::Path) -> Result<image::DynamicImage, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("failed to open image: {e}"))?;
+    decode_heif_bytes(&bytes)
 }
 
 fn parse_exif_map(
@@ -155,6 +160,7 @@ pub fn read_image_with_metadata(
     entry: DirEntryMeta,
     ctx: &egui::Context,
     available_width: Option<f32>,
+    file_size: Option<u64>,
 ) -> Result<ImageMeta, String> {
     // Get the filename for the title
     let title = entry
@@ -167,113 +173,126 @@ pub fn read_image_with_metadata(
     // Create a HashMap to store metadata
     let mut metadata = HashMap::new();
 
-    // Open the image file
-    let reader =
-        image::ImageReader::open(&entry.path).map_err(|e| format!("failed to open image: {e}"))?;
-    let img_format = reader.format();
-    let mut decoder = reader
-        .into_decoder()
-        .map_err(|e| format!("failed to create decoder for image: {e}"))?;
-    let exif_bytes = match decoder.exif_metadata() {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            tracing::warn!("Failed to extract EXIF metadata: {e}");
-            None
-        }
-    };
-    let (exif_data, exif_orientation) = exif_bytes
-        .as_deref()
-        .map(parse_exif_map)
-        .unwrap_or((None, None));
-    let decoder_orientation = match decoder.orientation() {
-        Ok(orientation) => orientation,
-        Err(e) => {
-            tracing::warn!("Failed to get image orientation: {e}");
-            image::metadata::Orientation::NoTransforms
-        }
-    };
     let ext = super::path_to_ext_info(&entry.path);
-    // HEIF transforms (`irot`/`imir`) are already applied by `heifer`; only fall back to
-    // EXIF orientation on other formats (e.g., WebP with `Exif\0\0` prefix) where the
-    // decoder returned `NoTransforms`.
-    let orientation = if decoder_orientation == image::metadata::Orientation::NoTransforms
-        && !matches!(ext.as_str(), "heic" | "heif")
-    {
-        exif_orientation.unwrap_or(image::metadata::Orientation::NoTransforms)
-    } else {
-        decoder_orientation
-    };
-
-    if let Ok(metadata_os) = std::fs::metadata(&entry.path) {
-        let size = metadata_os.len();
+    let (mut img, exif_data, img_format) = if matches!(ext.as_str(), "heic" | "heif") {
+        // Read HEIC/HEIF once and extract metadata + decode from the same buffer
+        let bytes = std::fs::read(&entry.path).map_err(|e| format!("failed to open image: {e}"))?;
+        let (exif_data, _) = heifer::read_metadata(&bytes)
+            .ok()
+            .and_then(|m| m.exif)
+            .as_deref()
+            .map(parse_exif_map)
+            .unwrap_or((None, None));
         metadata.insert(
             metadata::IMG_FILE_SIZE.to_string(),
-            crate::utils::format::format_size(size, false),
+            crate::utils::format::format_size(bytes.len() as u64, false),
         );
-    }
-
-    // Try to get format-specific information
-    if let Some(format) = img_format {
-        let name = match format {
-            ImageFormat::Jpeg => "JPEG".to_string(),
-            ImageFormat::Png => "PNG".to_string(),
-            ImageFormat::Gif => "GIF".to_string(),
-            ImageFormat::WebP => "WebP".to_string(),
-            ImageFormat::Tiff => "TIFF".to_string(),
-            ImageFormat::Bmp => "BMP".to_string(),
-            ImageFormat::Ico => "ICO".to_string(),
-            ImageFormat::Tga => "TGA".to_string(),
-            ImageFormat::Dds => "DDS".to_string(),
-            ImageFormat::Farbfeld => "Farbfeld".to_string(),
-            ImageFormat::Avif => "AVIF".to_string(),
-            ImageFormat::Qoi => "QOI".to_string(),
-            _ => {
-                // Handle additional formats from image_extras
-                let format_str = format!("{format:?}");
-                match format_str.as_str() {
-                    "Ora" => "OpenRaster".to_string(),
-                    "Otb" => "OTA Bitmap".to_string(),
-                    "Pcx" => "PCX".to_string(),
-                    "Sgi" => "SGI".to_string(),
-                    "Wbmp" => "Wireless Bitmap".to_string(),
-                    "Xbm" => "X BitMap".to_string(),
-                    "Xpm" => "X PixMap".to_string(),
-                    "Pnm" => "PNM".to_string(),
-                    _ => format_str,
-                }
+        metadata.insert(
+            metadata::IMG_FORMAT.to_string(),
+            if ext == "heic" { "HEIC" } else { "HEIF" }.to_string(),
+        );
+        let img = decode_heif_bytes(&bytes)?;
+        (img, exif_data, None)
+    } else {
+        // Open the image file
+        let reader = image::ImageReader::open(&entry.path)
+            .map_err(|e| format!("failed to open image: {e}"))?;
+        let img_format = reader.format();
+        let mut decoder = reader
+            .into_decoder()
+            .map_err(|e| format!("failed to create decoder for image: {e}"))?;
+        let exif_bytes = match decoder.exif_metadata() {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::warn!("Failed to extract EXIF metadata: {e}");
+                None
             }
         };
-        metadata.insert(metadata::IMG_FORMAT.to_string(), name);
-
-        // Add format-specific metadata
-        if format == ImageFormat::Gif {
-            // For GIF files, use URI source to enable animation
-            let uri = image_path_to_uri(&entry.path);
-            // need to manually clear cache to reload the gif if there is a
-            // change in content.
-            //
-            // ctx.forget_image(&uri) won't work because internal egui animation
-            // code creates one uri per gif animation frame.
-            for loader in ctx.loaders().image.lock().iter() {
-                loader.forget_all();
+        let (exif_data, exif_orientation) = exif_bytes
+            .as_deref()
+            .map(parse_exif_map)
+            .unwrap_or((None, None));
+        let decoder_orientation = match decoder.orientation() {
+            Ok(orientation) => orientation,
+            Err(e) => {
+                tracing::warn!("Failed to get image orientation: {e}");
+                image::metadata::Orientation::NoTransforms
             }
-            let meta = crate::models::preview_content::ImageMeta::from_uri(
-                title, metadata, uri, exif_data,
+        };
+        let orientation = if decoder_orientation == image::metadata::Orientation::NoTransforms {
+            exif_orientation.unwrap_or(image::metadata::Orientation::NoTransforms)
+        } else {
+            decoder_orientation
+        };
+
+        if let Some(size) =
+            file_size.or_else(|| std::fs::metadata(&entry.path).ok().map(|m| m.len()))
+        {
+            metadata.insert(
+                metadata::IMG_FILE_SIZE.to_string(),
+                crate::utils::format::format_size(size, false),
             );
-
-            // Skip cache saving for GIF as requested
-            return Ok(meta);
         }
-    }
 
-    let mut img = match super::path_to_ext_info(&entry.path).as_str() {
-        "heic" | "heif" => decode_heif(&entry.path)?,
-        _ => image::DynamicImage::from_decoder(decoder)
-            .map_err(|e| format!("Failed to decode image: {e}"))?,
+        // Try to get format-specific information
+        if let Some(format) = img_format {
+            let name = match format {
+                ImageFormat::Jpeg => "JPEG".to_string(),
+                ImageFormat::Png => "PNG".to_string(),
+                ImageFormat::Gif => "GIF".to_string(),
+                ImageFormat::WebP => "WebP".to_string(),
+                ImageFormat::Tiff => "TIFF".to_string(),
+                ImageFormat::Bmp => "BMP".to_string(),
+                ImageFormat::Ico => "ICO".to_string(),
+                ImageFormat::Tga => "TGA".to_string(),
+                ImageFormat::Dds => "DDS".to_string(),
+                ImageFormat::Farbfeld => "Farbfeld".to_string(),
+                ImageFormat::Avif => "AVIF".to_string(),
+                ImageFormat::Qoi => "QOI".to_string(),
+                _ => {
+                    // Handle additional formats from image_extras
+                    let format_str = format!("{format:?}");
+                    match format_str.as_str() {
+                        "Ora" => "OpenRaster".to_string(),
+                        "Otb" => "OTA Bitmap".to_string(),
+                        "Pcx" => "PCX".to_string(),
+                        "Sgi" => "SGI".to_string(),
+                        "Wbmp" => "Wireless Bitmap".to_string(),
+                        "Xbm" => "X BitMap".to_string(),
+                        "Xpm" => "X PixMap".to_string(),
+                        "Pnm" => "PNM".to_string(),
+                        _ => format_str,
+                    }
+                }
+            };
+            metadata.insert(metadata::IMG_FORMAT.to_string(), name);
+
+            // Add format-specific metadata
+            if format == ImageFormat::Gif {
+                // For GIF files, use URI source to enable animation
+                let uri = image_path_to_uri(&entry.path);
+                // need to manually clear cache to reload the gif if there is a
+                // change in content.
+                //
+                // ctx.forget_image(&uri) won't work because internal egui animation
+                // code creates one uri per gif animation frame.
+                for loader in ctx.loaders().image.lock().iter() {
+                    loader.forget_all();
+                }
+                let meta = crate::models::preview_content::ImageMeta::from_uri(
+                    title, metadata, uri, exif_data,
+                );
+
+                // Skip cache saving for GIF as requested
+                return Ok(meta);
+            }
+        }
+
+        let mut img = image::DynamicImage::from_decoder(decoder)
+            .map_err(|e| format!("Failed to decode image: {e}"))?;
+        img.apply_orientation(orientation);
+        (img, exif_data, img_format)
     };
-
-    img.apply_orientation(orientation);
-
     // Extract basic image information
     let orig_dimensions = img.dimensions();
     metadata.insert(
