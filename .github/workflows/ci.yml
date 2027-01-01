@@ -253,9 +253,17 @@ jobs:
         tag: ${{ github.ref }}
 
   bundle-windows:
-    name: Bundle Packaging (Windows)
+    name: Bundle Packaging (Windows - ${{ matrix.arch }})
     needs: test
-    runs-on: windows-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-latest
+          - arch: aarch64
+            runner: windows-11-arm
     steps:
     - uses: actions/checkout@v5
 
@@ -269,13 +277,13 @@ jobs:
       run: |
         cargo build --no-default-features --release
         cd target\release
-        Compress-Archive -Path kiorg.exe -DestinationPath ..\..\kiorg-x86_64-windows.zip
+        Compress-Archive -Path kiorg.exe -DestinationPath ..\..\kiorg-${{ matrix.arch }}-windows.zip
 
     - name: Upload artifacts
       uses: actions/upload-artifact@v6
       with:
-        name: kiorg-${{ github.event.pull_request.head.sha || github.sha }}-x86_64-windows.zip
-        path: kiorg-x86_64-windows.zip
+        name: kiorg-${{ github.event.pull_request.head.sha || github.sha }}-${{ matrix.arch }}-windows.zip
+        path: kiorg-${{ matrix.arch }}-windows.zip
         if-no-files-found: error
 
     - name: Upload binary to GitHub Release
@@ -284,6 +292,6 @@ jobs:
       with:
         overwrite: true
         repo_token: ${{ secrets.GITHUB_TOKEN }}
-        asset_name: kiorg-${{ github.ref_name }}-x86_64-windows.zip
-        file: kiorg-x86_64-windows.zip
+        asset_name: kiorg-${{ github.ref_name }}-${{ matrix.arch }}-windows.zip
+        file: kiorg-${{ matrix.arch }}-windows.zip
         tag: ${{ github.ref }}
