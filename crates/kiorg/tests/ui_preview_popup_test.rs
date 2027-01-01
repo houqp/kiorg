@@ -309,3 +309,69 @@ fn assert_zoom_close(actual: f32, expected: f32) {
         "zoom {actual} should stay near {expected} (delta {delta})"
     );
 }
+
+#[test]
+fn test_text_preview_popup_loads_full_untruncated_file() {
+    let temp_dir = tempdir().unwrap();
+    let rs_path = temp_dir.path().join("long_file.rs");
+    let mut content = String::new();
+    for i in 0..500 {
+        content.push_str(&format!("let line_{i} = {i};\n"));
+    }
+    std::fs::write(&rs_path, &content).unwrap();
+
+    let mut harness = create_harness(&temp_dir);
+
+    // Wait for bounded side-panel preview to load
+    let side_panel_loaded = wait_for_condition(|| {
+        harness.step();
+        matches!(
+            harness.state().preview_content.as_ref(),
+            Some(PreviewContent::HighlightedCode { .. })
+        )
+    });
+    assert!(side_panel_loaded, "side-panel preview should load");
+
+    match harness.state().preview_content.as_ref() {
+        Some(PreviewContent::HighlightedCode { job, truncated }) => {
+            assert!(truncated, "side-panel preview should be truncated");
+            assert!(job.text.contains("let line_0 = 0;"));
+            assert!(!job.text.contains("let line_499 = 499;"));
+            assert!(job.text.ends_with("… (preview truncated)"));
+        }
+        other => panic!("expected truncated HighlightedCode, got {other:?}"),
+    }
+
+    // Open the full preview popup with Shift+K and verify it loads the complete file
+    harness.key_press_modifiers(shift_modifiers(), Key::K);
+    harness.step();
+    assert!(matches!(
+        harness.state().show_popup,
+        Some(PopupType::Preview)
+    ));
+
+    let full_loaded = wait_for_condition(|| {
+        harness.step();
+        matches!(
+            harness.state().preview_content.as_ref(),
+            Some(PreviewContent::HighlightedCode {
+                truncated: false,
+                ..
+            })
+        )
+    });
+    assert!(
+        full_loaded,
+        "popup preview should load full untruncated file"
+    );
+
+    match harness.state().preview_content.as_ref() {
+        Some(PreviewContent::HighlightedCode { job, truncated }) => {
+            assert!(!truncated, "popup preview must not be truncated");
+            assert!(job.text.contains("let line_0 = 0;"));
+            assert!(job.text.contains("let line_499 = 499;"));
+            assert!(!job.text.contains("preview truncated"));
+        }
+        other => panic!("expected full HighlightedCode in popup, got {other:?}"),
+    }
+}

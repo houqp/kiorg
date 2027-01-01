@@ -185,7 +185,10 @@ pub fn handle_show_file_popup(app: &mut Kiorg, ctx: &egui::Context) {
             if app.cached_preview_path.as_deref() == Some(path.as_path())
                 && matches!(
                     app.preview_content,
-                    Some(PreviewContent::HighlightedCode(_))
+                    Some(PreviewContent::HighlightedCode {
+                        truncated: false,
+                        ..
+                    })
                 )
             {
                 app.show_popup = Some(PopupType::Preview);
@@ -277,12 +280,12 @@ fn render_content(
                     );
                 });
         }
-        PreviewContent::HighlightedCode(layout_job) => {
+        PreviewContent::HighlightedCode { job, .. } => {
             // Display syntax highlighted code with both horizontal and vertical scrolling
             egui::ScrollArea::both()
                 .auto_shrink([false; 2])
                 .show(ui, |ui| {
-                    crate::ui::preview::text::render_highlighted(ui, layout_job);
+                    crate::ui::preview::text::render_highlighted(ui, job);
                 });
         }
         PreviewContent::Image(image_meta) => {

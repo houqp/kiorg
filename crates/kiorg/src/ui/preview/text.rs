@@ -30,7 +30,11 @@ pub fn render(ui: &mut egui::Ui, text: &str, colors: &AppColors) {
     ui.label(RichText::new(text).color(colors.fg));
 }
 
-pub fn find_syntax_from_path(path: &std::path::Path) -> Option<&'static SyntaxReference> {
+const MAX_HIGHLIGHT_BYTES: usize = 48 * 1024;
+const MAX_HIGHLIGHT_LINES: usize = 400;
+const SNIPPET_BYTES: usize = 1000;
+
+fn find_syntax_by_name_or_ext(path: &std::path::Path) -> Option<&'static SyntaxReference> {
     let syntaxes = &*SYNTAXES;
     let name = path
         .file_name()
@@ -44,7 +48,11 @@ pub fn find_syntax_from_path(path: &std::path::Path) -> Option<&'static SyntaxRe
         .extension()
         .map(|e| e.to_string_lossy())
         .unwrap_or_default();
-    if let Some(s) = syntaxes.find_syntax_by_extension(&ext) {
+    syntaxes.find_syntax_by_extension(&ext)
+}
+
+pub fn find_syntax_from_path(path: &std::path::Path) -> Option<&'static SyntaxReference> {
+    if let Some(s) = find_syntax_by_name_or_ext(path) {
         return Some(s);
     }
 
@@ -54,8 +62,7 @@ pub fn find_syntax_from_path(path: &std::path::Path) -> Option<&'static SyntaxRe
         Err(_) => return None,
     };
     if let Some(Ok(line)) = reader.lines().next() {
-        // Use the first line to detect syntax
-        return syntaxes.find_syntax_by_first_line(&line);
+        return SYNTAXES.find_syntax_by_first_line(&line);
     }
     None
 }
@@ -150,39 +157,67 @@ pub fn load_async(app: &mut Kiorg, entry: DirEntryMeta, file_size: u64, font_siz
 
         let path = &entry.path;
 
-        if let Some(syntax) = find_syntax_from_path(path) {
-            // For supported languages, load the full file and compute syntax-highlighted LayoutJob on the worker thread
-            load_full_text(path, syntax, font_size)
-        } else {
-            // For other files, use the truncated preview
-            try_load_utf8_str(path.clone(), file_size)
+        if let Some(syntax) = find_syntax_by_name_or_ext(path) {
+            return load_preview_text(path, syntax, font_size);
         }
+
+        // Open once and read only the 1 KB snippet first so extensionless binary/plain
+        // files don't pay for a 48 KB read; only read further if line 1 matches a shebang.
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) => return Ok(PreviewContent::text(format!("Error opening file: {e}"))),
+        };
+        let mut bytes = Vec::with_capacity(SNIPPET_BYTES.min(file_size as usize));
+        if let Err(e) = file
+            .by_ref()
+            .take(SNIPPET_BYTES as u64)
+            .read_to_end(&mut bytes)
+        {
+            return Ok(PreviewContent::text(format!("Error reading file: {e}")));
+        }
+
+        let first_line = bytes
+            .split(|&b| b == b'\n')
+            .next()
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            .and_then(|line| match std::str::from_utf8(line) {
+                Ok(text) => Some(text),
+                // The 1 KB snippet can end inside a multi-byte character; keep its valid prefix.
+                Err(e) if e.error_len().is_none() => {
+                    std::str::from_utf8(&line[..e.valid_up_to()]).ok()
+                }
+                Err(_) => None,
+            });
+        if let Some(syntax) = first_line.and_then(|line| SYNTAXES.find_syntax_by_first_line(line)) {
+            let remaining = (MAX_HIGHLIGHT_BYTES + 1).saturating_sub(bytes.len());
+            if remaining > 0
+                && let Err(e) = file.take(remaining as u64).read_to_end(&mut bytes)
+            {
+                return Ok(PreviewContent::text(format!("Error reading file: {e}")));
+            }
+            return highlight_prefix_bytes(&bytes, syntax, font_size);
+        }
+
+        // For other files, use the truncated preview
+        try_load_utf8_from_bytes(path.clone(), file_size, &bytes)
     });
 }
 
-/// Try to load a file as UTF-8 text
-pub fn try_load_utf8_str(path: PathBuf, file_size: u64) -> Result<PreviewContent, String> {
-    // TODO: reuse the buffer between file reads
-    let mut bytes: Vec<u8> = vec![0; std::cmp::min(1000, file_size as usize)];
-
-    let file = match std::fs::File::open(&path) {
-        Ok(file) => file,
-        Err(e) => return Ok(PreviewContent::text(format!("Error opening file: {e}"))),
-    };
-    let bytes_read = match std::io::BufReader::new(file).read(&mut bytes) {
-        Ok(bytes_read) => bytes_read,
-        Err(e) => return Ok(PreviewContent::text(format!("Error reading file: {e}"))),
-    };
-    let content = match std::str::from_utf8(&bytes[..bytes_read]) {
+fn try_load_utf8_from_bytes(
+    path: PathBuf,
+    file_size: u64,
+    bytes: &[u8],
+) -> Result<PreviewContent, String> {
+    let bytes_read = bytes.len().min(SNIPPET_BYTES);
+    let slice = &bytes[..bytes_read];
+    let content = match std::str::from_utf8(slice) {
         Ok(content) => Some(content.to_string()),
         Err(e) => {
-            // Extract valid UTF-8 up to the error
+            // Extract valid UTF-8 up to the error. If we have a substantial amount of
+            // valid UTF-8 (within 4 bytes of the read length), display what we can.
             let valid_up_to = e.valid_up_to();
-
-            // If we have a substantial amount of valid UTF-8 (within 4 bytes of 1000),
-            // use from_utf8_lossy to display what we can
-            if valid_up_to > bytes_read - 4 {
-                Some(String::from_utf8_lossy(&bytes[..valid_up_to]).to_string())
+            if bytes_read >= 4 && valid_up_to > bytes_read - 4 {
+                Some(String::from_utf8_lossy(&slice[..valid_up_to]).to_string())
             } else {
                 None
             }
@@ -226,7 +261,83 @@ pub fn render_generic_file(path: PathBuf, size: u64) -> Result<PreviewContent, S
     )))
 }
 
-/// Load full text content
+/// Truncate text to at most `MAX_HIGHLIGHT_LINES` lines.
+fn truncate_to_max_lines(text: &str) -> (&str, bool) {
+    let mut lines = 0usize;
+    for (idx, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            lines += 1;
+            if lines >= MAX_HIGHLIGHT_LINES {
+                return (&text[..=idx], idx + 1 < text.len());
+            }
+        }
+    }
+    (text, false)
+}
+
+fn highlight_prefix_bytes(
+    bytes: &[u8],
+    syntax: &SyntaxReference,
+    font_size: f32,
+) -> Result<PreviewContent, String> {
+    let hit_byte_cap = bytes.len() > MAX_HIGHLIGHT_BYTES;
+    let bounded = if hit_byte_cap {
+        &bytes[..MAX_HIGHLIGHT_BYTES]
+    } else {
+        bytes
+    };
+    let text = match std::str::from_utf8(bounded) {
+        Ok(s) => s,
+        Err(e) if hit_byte_cap && e.error_len().is_none() => {
+            // Byte cap split a multi-byte UTF-8 sequence at the end; trim to valid prefix.
+            std::str::from_utf8(&bounded[..e.valid_up_to()]).unwrap_or_default()
+        }
+        Err(_) => {
+            let lossy = String::from_utf8_lossy(bounded);
+            let (snippet, hit_line_cap) = truncate_to_max_lines(&lossy);
+            let mut out = snippet.to_string();
+            if hit_byte_cap || hit_line_cap {
+                out.push_str("\n… (preview truncated)");
+            }
+            return Ok(PreviewContent::text(out));
+        }
+    };
+    let (snippet, hit_line_cap) = truncate_to_max_lines(text);
+    let truncated = hit_byte_cap || hit_line_cap;
+    let mut job = build_highlighted_layout_job(snippet, syntax, font_size);
+    if truncated {
+        job.append(
+            "\n… (preview truncated)",
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::monospace(font_size),
+                color: egui::Color32::GRAY,
+                italics: true,
+                ..Default::default()
+            },
+        );
+    }
+    Ok(PreviewContent::HighlightedCode {
+        job: Arc::new(job),
+        truncated,
+    })
+}
+
+/// Load bounded text content for side-panel syntax-highlighted preview
+fn load_preview_text(
+    path: &std::path::Path,
+    syntax: &SyntaxReference,
+    font_size: f32,
+) -> Result<PreviewContent, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("Failed to read file: {e}"))?;
+    let mut bytes = Vec::with_capacity(8192);
+    file.take((MAX_HIGHLIGHT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read file: {e}"))?;
+    highlight_prefix_bytes(&bytes, syntax, font_size)
+}
+
+/// Load full text content (used by the preview popup)
 pub fn load_full_text(
     path: &std::path::Path,
     syntax: &SyntaxReference,
@@ -234,9 +345,10 @@ pub fn load_full_text(
 ) -> Result<PreviewContent, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("Failed to read file: {e}"))?;
     match std::str::from_utf8(&bytes) {
-        Ok(text) => Ok(PreviewContent::HighlightedCode(Arc::new(
-            build_highlighted_layout_job(text, syntax, font_size),
-        ))),
+        Ok(text) => Ok(PreviewContent::HighlightedCode {
+            job: Arc::new(build_highlighted_layout_job(text, syntax, font_size)),
+            truncated: false,
+        }),
         Err(_) => Ok(PreviewContent::text(
             String::from_utf8_lossy(&bytes).into_owned(),
         )),
@@ -535,5 +647,54 @@ mod tests {
         };
         assert_eq!(color_for("comment line 1"), color_for("comment line 2"));
         assert_ne!(color_for("comment line 2"), color_for("let"));
+    }
+
+    #[test]
+    fn test_preview_text_truncates_while_full_text_is_unbounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many_lines.rs");
+        let mut content = String::new();
+        for i in 0..500 {
+            content.push_str(&format!("let v_{i} = {i};\n"));
+        }
+        std::fs::write(&path, &content).unwrap();
+
+        let syntax = SYNTAXES.find_syntax_by_extension("rs").unwrap();
+        let PreviewContent::HighlightedCode {
+            job: preview_job,
+            truncated,
+        } = load_preview_text(&path, syntax, 14.0).unwrap()
+        else {
+            panic!("expected highlighted preview");
+        };
+        assert!(truncated);
+        assert!(preview_job.text.contains("let v_0 = 0;"));
+        assert!(!preview_job.text.contains("let v_450 = 450;"));
+        assert!(preview_job.text.ends_with("… (preview truncated)"));
+
+        // Full loader for popup must stay untruncated
+        let PreviewContent::HighlightedCode {
+            job: full_job,
+            truncated: full_truncated,
+        } = load_full_text(&path, syntax, 14.0).unwrap()
+        else {
+            panic!("expected full highlighted code");
+        };
+        assert!(!full_truncated);
+        assert!(full_job.text.contains("let v_499 = 499;"));
+        assert!(!full_job.text.contains("preview truncated"));
+
+        // Byte cap splitting a multi-byte UTF-8 char must still highlight cleanly
+        let mut multibyte = "é".repeat(MAX_HIGHLIGHT_BYTES / 2 + 10);
+        multibyte.insert(0, 'a'); // shift boundary onto mid-character
+        let PreviewContent::HighlightedCode {
+            job: byte_job,
+            truncated: byte_truncated,
+        } = highlight_prefix_bytes(multibyte.as_bytes(), syntax, 14.0).unwrap()
+        else {
+            panic!("expected highlighted preview for multi-byte UTF-8 cap");
+        };
+        assert!(byte_truncated);
+        assert!(byte_job.text.ends_with("… (preview truncated)"));
     }
 }
