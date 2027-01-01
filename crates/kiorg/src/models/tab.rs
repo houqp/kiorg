@@ -238,15 +238,19 @@ impl Tab {
         })
     }
 
-    fn range_selected_indices(&self) -> Option<impl Iterator<Item = usize> + '_> {
+    fn range_selected_indices(&self) -> Option<impl ExactSizeIterator<Item = usize> + '_> {
         let (start, end) = self.get_range_selection_range()?;
-        let entries_len = self.entries.len();
-        Some(
-            self.cached_filtered_entries
-                .iter()
-                .copied()
-                .filter(move |&i| (start..=end).contains(&i) && i < entries_len),
-        )
+        // Filtering preserves entry order. Bound the slice without scanning it every frame.
+        let indices = &self.cached_filtered_entries;
+        let upper = indices.partition_point(|&i| i <= end && i < self.entries.len());
+        let lower = indices[..upper].partition_point(|&i| i < start);
+        Some(indices[lower..upper].iter().copied())
+    }
+
+    pub(crate) fn selection_count(&self) -> Option<usize> {
+        self.range_selected_indices()
+            .map(|indices| indices.len())
+            .or_else(|| (!self.marked_entries.is_empty()).then_some(self.marked_entries.len()))
     }
 
     /// Get all entries that are currently selected via range selection
